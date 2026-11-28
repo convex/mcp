@@ -578,7 +578,12 @@ export class McpServer<UserId extends string = string> {
     }
     // Absent header means 2025-03-26 (Streamable HTTP §Protocol Version Header).
     if (headerVersion && !PROTOCOL_VERSIONS.includes(headerVersion)) {
-      return respond(unsupportedVersion(null, headerVersion));
+      const id =
+        isObject(body) &&
+        (typeof body.id === "string" || typeof body.id === "number")
+          ? body.id
+          : null;
+      return respond(unsupportedVersion(id, headerVersion));
     }
     return respond(await this.handleLegacy(ctx, body, headerVersion, user));
   }

@@ -261,6 +261,52 @@ describe("MCP 2026-07-28 (stateless)", () => {
     expect(body.error.data).toMatchObject({ requested: "2099-01-01", supported: expect.arrayContaining(["2026-07-28"]) });
   });
 
+  test("unsupported MCP-Protocol-Version header preserves request id (-32022)", async () => {
+    const numId = await call(
+      s(),
+      ctx(),
+      { jsonrpc: "2.0", id: 42, method: "tools/list" },
+      "2099-01-01",
+    );
+    expect(numId.status).toBe(400);
+    expect(numId.body.id).toBe(42);
+    expect(numId.body.error.code).toBe(-32022);
+    expect(numId.body.error.data).toMatchObject({
+      requested: "2099-01-01",
+      supported: expect.arrayContaining(["2026-07-28"]),
+    });
+
+    const strId = await call(
+      s(),
+      ctx(),
+      { jsonrpc: "2.0", id: "req-1", method: "tools/list" },
+      "2099-01-01",
+    );
+    expect(strId.status).toBe(400);
+    expect(strId.body.id).toBe("req-1");
+    expect(strId.body.error.code).toBe(-32022);
+
+    const notif = await call(
+      s(),
+      ctx(),
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      "2099-01-01",
+    );
+    expect(notif.status).toBe(400);
+    expect(notif.body.id).toBeNull();
+    expect(notif.body.error.code).toBe(-32022);
+
+    const batch = await call(
+      s(),
+      ctx(),
+      [{ jsonrpc: "2.0", id: 1, method: "ping" }],
+      "2099-01-01",
+    );
+    expect(batch.status).toBe(400);
+    expect(batch.body.id).toBeNull();
+    expect(batch.body.error.code).toBe(-32022);
+  });
+
   test("missing required _meta is -32602 / 400; unknown methods 404", async () => {
     const res = await s().handleMcp(
       ctx(),
