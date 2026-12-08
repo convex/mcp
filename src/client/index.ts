@@ -182,6 +182,25 @@ export function createTool<UserId extends string>() {
 }
 
 // ---------------------------------------------------------------------------
+// Resources
+
+export type ResourceDefinition<UserId extends string = string> = {
+  /** The URI agents read and subscribe to, e.g. "todos://open". */
+  uri: string;
+  title?: string;
+  description: string;
+  /** OAuth scope required to list, read and subscribe. */
+  scope?: string;
+  /**
+   * Returns the resource's current value for this user. Open
+   * `subscriptions/listen` streams call it every `pollMs` and notify the agent
+   * when the value changes, so keep it a cheap, deterministic read: a
+   * timestamp or random ID in the value counts as a change.
+   */
+  read: (ctx: ToolCtx, user: McpUser<UserId>) => Promise<unknown>;
+};
+
+// ---------------------------------------------------------------------------
 // Server
 
 export type McpServerOptions<UserId extends string = string> = {
@@ -192,6 +211,18 @@ export type McpServerOptions<UserId extends string = string> = {
   /** Guidance for the model on how to use this server's tools. */
   instructions?: string;
   tools: Record<string, ToolDefinition<any, any, UserId>>;
+  /** Values agents can read, and subscribe to for updates, keyed by name. */
+  resources?: Record<string, ResourceDefinition<UserId>>;
+  /** Timing of `subscriptions/listen` streams. */
+  subscriptions?: {
+    /** How often each open stream re-reads its resources. Default 2000. */
+    pollMs?: number;
+    /**
+     * When the server ends a stream, so the agent has to listen again.
+     * Default 10 minutes. Keep it under 30, where Convex stops HTTP actions.
+     */
+    maxDurationMs?: number;
+  };
   /**
    * Your app's consent page. Users are sent to `${consentUrl}?request=<id>`;
    * the page signs them in, shows `getAuthRequest`, and calls `authorize`.
@@ -261,6 +292,11 @@ const META = "io.modelcontextprotocol/";
 const HEADER_MISMATCH = -32020;
 const UNSUPPORTED_PROTOCOL_VERSION = -32022;
 const TOOLS_LIST_TTL_MS = 5 * 60_000;
+const DEFAULT_POLL_MS = 2_000;
+const DEFAULT_STREAM_MS = 10 * 60_000;
+const KEEPALIVE_MS = 15_000;
+// Bounds the function calls one stream makes per poll.
+const MAX_SUBSCRIBED_URIS = 20;
 
 const AUTH_REQUEST_TTL_MS = 10 * 60_000;
 const CODE_TTL_MS = 60_000;
@@ -284,6 +320,11 @@ type CompiledTool = {
 
 export class McpServer<UserId extends string = string> {
   private readonly tools: Map<string, CompiledTool>;
+  /** Keyed by URI. */
+  private readonly resources = new Map<
+    string,
+    ResourceDefinition<UserId> & { name: string }
+  >();
   readonly path: string;
   private warned = false;
 
@@ -292,6 +333,17 @@ export class McpServer<UserId extends string = string> {
     public options: McpServerOptions<UserId>,
   ) {
     this.path = normalizePath(options.path ?? "/mcp");
+    for (const [name, definition] of Object.entries(options.resources ?? {})) {
+      if (definition.scope && !options.scopes?.[definition.scope]) {
+        throw new Error(
+          `Resource "${name}" requires scope "${definition.scope}", which is not in \`scopes\``,
+        );
+      }
+      if (this.resources.has(definition.uri)) {
+        throw new Error(`Duplicate MCP resource URI "${definition.uri}"`);
+      }
+      this.resources.set(definition.uri, { name, ...definition });
+    }
     this.tools = new Map();
     for (const [name, definition] of Object.entries(options.tools)) {
       if (!/^[A-Za-z0-9_.-]{1,128}$/.test(name)) {
@@ -650,7 +702,7 @@ export class McpServer<UserId extends string = string> {
       case "server/discover":
         return result({
           supportedVersions: PROTOCOL_VERSIONS,
-          capabilities: this.capabilities,
+          capabilities: this.capabilities(true),
           ...(this.options.instructions
             ? { instructions: this.options.instructions }
             : {}),
@@ -672,9 +724,24 @@ export class McpServer<UserId extends string = string> {
         if (!this.allowed(t, user)) return this.insufficientScope(t.definition.scope!);
         return result(await this.callTool(ctx, t, params.arguments ?? {}, user));
       }
-      default:
-        return json(rpcError(id, -32601, `Method not found: ${method}`), 404);
+      case "resources/list":
+        if (!this.resources.size) break;
+        return result({
+          resources: this.listResources(user),
+          ttlMs: TOOLS_LIST_TTL_MS,
+          cacheScope: "private",
+        });
+      case "resources/read": {
+        if (!this.resources.size) break;
+        const read = await this.readResource(ctx, params.uri, user);
+        if (read.error) return json(rpcError(id, read.error.code, read.error.message), 200);
+        return result({ ...read, ttlMs: 0, cacheScope: "private" });
+      }
+      case "subscriptions/listen":
+        if (!this.resources.size) break;
+        return this.listen(ctx, request, id, params, user);
     }
+    return json(rpcError(id, -32601, `Method not found: ${method}`), 404);
   }
 
   /** MCP 2025-03-26 through 2025-11-25 (initialize-based, stateless here). */
@@ -738,7 +805,7 @@ export class McpServer<UserId extends string = string> {
             : LATEST_LEGACY_VERSION;
         return rpcResult(id, {
           protocolVersion,
-          capabilities: this.capabilities,
+          capabilities: this.capabilities(false),
           serverInfo: this.serverInfo,
           ...(this.options.instructions
             ? { instructions: this.options.instructions }
@@ -757,9 +824,16 @@ export class McpServer<UserId extends string = string> {
         }
         return rpcResult(id, await this.callTool(ctx, t, p.arguments ?? {}, user));
       }
-      default:
-        return rpcError(id, -32601, `Method not found: ${method}`);
+      case "resources/list":
+        if (!this.resources.size) break;
+        return rpcResult(id, { resources: this.listResources(user) });
+      case "resources/read": {
+        if (!this.resources.size) break;
+        const read = await this.readResource(ctx, p.uri, user);
+        return read.error ? rpcError(id, read.error.code, read.error.message) : rpcResult(id, read);
+      }
     }
+    return rpcError(id, -32601, `Method not found: ${method}`);
   }
 
   private get serverInfo() {
@@ -770,8 +844,139 @@ export class McpServer<UserId extends string = string> {
     };
   }
 
-  private get capabilities() {
-    return { tools: { listChanged: false } };
+  /** Only the 2026-07-28 protocol has `subscriptions/listen`. */
+  private capabilities(modern: boolean) {
+    return {
+      tools: { listChanged: false },
+      ...(this.resources.size
+        ? { resources: { listChanged: false, subscribe: modern } }
+        : {}),
+    };
+  }
+
+  private listResources(user: McpUser<UserId>) {
+    return [...this.resources.values()]
+      .filter((r) => this.allowed(r, user))
+      .map((r) => ({
+        uri: r.uri,
+        name: r.name,
+        ...(r.title ? { title: r.title } : {}),
+        description: r.description,
+        mimeType: "application/json",
+      }));
+  }
+
+  /** The resource at `uri`, if it exists and this connection's scopes allow it. */
+  private resourceFor(uri: unknown, user: McpUser<UserId>) {
+    const found = typeof uri === "string" ? this.resources.get(uri) : undefined;
+    return found && this.allowed(found, user) ? found : undefined;
+  }
+
+  /** `resources/read` result, or a JSON-RPC error to send instead. */
+  private async readResource(
+    ctx: ToolCtx,
+    uri: unknown,
+    user: McpUser<UserId>,
+  ): Promise<
+    | { contents: { uri: string; mimeType: string; text: string }[]; error?: never }
+    | { error: { code: number; message: string }; contents?: never }
+  > {
+    const found = this.resourceFor(uri, user);
+    if (!found) return { error: { code: -32602, message: `Resource not found: ${String(uri)}` } };
+    try {
+      const value = await found.read(ctx, user);
+      return {
+        contents: [
+          {
+            uri: found.uri,
+            mimeType: "application/json",
+            text: JSON.stringify(toJsonValue(value) ?? null),
+          },
+        ],
+      };
+    } catch (error) {
+      console.error(`MCP resource "${found.name}" failed`, error);
+      return { error: { code: -32603, message: "Reading the resource failed" } };
+    }
+  }
+
+  /**
+   * `subscriptions/listen`: an SSE response that sends
+   * `notifications/resources/updated` when a resource's value changes. HTTP
+   * actions can't subscribe to queries, so this re-reads on a timer.
+   */
+  private async listen(
+    ctx: ToolCtx,
+    request: Request,
+    id: string | number,
+    params: Record<string, unknown>,
+    user: McpUser<UserId>,
+  ): Promise<Response> {
+    const filter = isObject(params.notifications) ? params.notifications : {};
+    const requested = Array.isArray(filter.resourceSubscriptions)
+      ? [...new Set(filter.resourceSubscriptions)]
+      : [];
+    // The last value sent or seen for each accepted URI. URIs that are
+    // unknown, out of scope or unreadable are left out of the acknowledgment.
+    const seen = new Map<string, string>();
+    for (const uri of requested.slice(0, MAX_SUBSCRIBED_URIS)) {
+      const read = await this.readResource(ctx, uri, user);
+      if (read.contents) seen.set(uri as string, read.contents[0].text);
+    }
+
+    const pollMs = this.options.subscriptions?.pollMs ?? DEFAULT_POLL_MS;
+    const maxMs = this.options.subscriptions?.maxDurationMs ?? DEFAULT_STREAM_MS;
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = writable.getWriter();
+    const encoder = new TextEncoder();
+    const subscription = { [`${META}subscriptionId`]: id };
+    const send = (message: unknown) =>
+      writer.write(encoder.encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`));
+    const notify = (method: string, body: Record<string, unknown>) =>
+      send({ jsonrpc: "2.0", method, params: { _meta: subscription, ...body } });
+
+    const pump = async () => {
+      await notify("notifications/subscriptions/acknowledged", {
+        notifications: seen.size ? { resourceSubscriptions: [...seen.keys()] } : {},
+      });
+      const end = Date.now() + maxMs;
+      let lastWrite = Date.now();
+      while (seen.size && Date.now() < end) {
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        // Convex aborts `request.signal` when the agent disconnects.
+        if (request.signal?.aborted) break;
+        // Revoking the connection or expiring its token ends the stream.
+        const current = await this.authenticate(ctx, request);
+        if (!current) break;
+        for (const [uri, previous] of seen) {
+          const read = await this.readResource(ctx, uri, current);
+          // A newly failing read counts as a change: the agent's next
+          // `resources/read` shows it the error.
+          const next = read.error ? "" : read.contents[0].text;
+          if (next === previous) continue;
+          seen.set(uri, next);
+          await notify("notifications/resources/updated", { uri });
+          lastWrite = Date.now();
+        }
+        if (Date.now() - lastWrite >= KEEPALIVE_MS) {
+          await writer.write(encoder.encode(": keepalive\n\n"));
+          lastWrite = Date.now();
+        }
+      }
+      await send(rpcResult(id, { resultType: "complete", _meta: subscription }));
+      await writer.close();
+    };
+    // Not awaited: the Response has to be returned for the agent to read it.
+    void pump().catch((error) => writer.abort(error).catch(() => {}));
+
+    return new Response(readable, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+      },
+    });
   }
 
   /** Tools visible to this connection, in definition order (deterministic). */
@@ -785,8 +990,9 @@ export class McpServer<UserId extends string = string> {
     return typeof name === "string" ? this.tools.get(name) : undefined;
   }
 
-  private allowed(t: CompiledTool, user: McpUser<UserId>) {
-    return !t.definition.scope || user.scopes.includes(t.definition.scope);
+  private allowed(item: CompiledTool | ResourceDefinition<UserId>, user: McpUser<UserId>) {
+    const scope = "definition" in item ? item.definition.scope : item.scope;
+    return !scope || user.scopes.includes(scope);
   }
 
   private insufficientScope(scope: string) {

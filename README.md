@@ -304,6 +304,36 @@ sees and can call tools in its granted scopes. A call outside those scopes
 gets HTTP 403 `insufficient_scope`. When a client requests no scope, the
 connection gets all of them.
 
+## Live updates
+
+Declare `resources` and agents can read them and subscribe to changes:
+
+```ts
+resources: {
+  open_todos: {
+    uri: "todos://open",
+    description: "The user's unfinished todos.",
+    scope: "todos:read",
+    read: (ctx, user) => ctx.runQuery(internal.todos.openForUser, { user }),
+  },
+},
+```
+
+An agent sends `subscriptions/listen` (MCP 2026-07-28) and gets an SSE stream
+with `notifications/resources/updated` when a value changes. It then calls
+`resources/read` for the new value.
+
+- The stream re-runs `read` every 2 seconds (`subscriptions.pollMs`), so each
+  open stream costs function calls even when nothing changes.
+- The server ends a stream after 10 minutes (`subscriptions.maxDurationMs`,
+  keep it under 30), and when the connection is revoked. The agent can listen
+  again, and should then read the resource, since changes between streams
+  aren't replayed.
+- Each open stream is a running HTTP action and counts toward your plan's
+  [concurrent action limit](https://docs.convex.dev/production/state/limits).
+  When an agent disconnects, the stream stops at its next poll.
+- Clients on older protocol versions can list and read, not subscribe.
+
 ## Authorization
 
 The component authenticates the connection and gives your tool the verified
@@ -405,8 +435,8 @@ const res = await t.fetch("/mcp", { method: "POST", headers: { Authorization: `B
   results.
 - **Device flow and the pasted-URL guide** are on by default. Turn them off
   with `deviceFlow: false`.
-- **Not yet supported:** server-to-client streaming (SSE progress,
-  sampling, elicitation), resources and prompts, and confidential clients.
+- **Not yet supported:** SSE progress on tool calls, sampling, elicitation,
+  resource templates, prompts, and confidential clients.
 - **Rate limiting.** Client registration and `/authorize` are rate limited
   through a bundled `@convex-dev/rate-limiter` instance. Limits are global or
   per client, not per IP. The MCP endpoint itself isn't rate limited yet.

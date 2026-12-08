@@ -175,9 +175,9 @@ DCR clients in bounded batches, rescheduling itself while batches are full.
 
 ## Not in v1
 
-- SSE streaming / progress notifications / server→client requests
-  (sampling, elicitation) — need a long-lived connection.
-- Resources & prompts (API leaves room: `resources:` / `prompts:` options).
+- Progress notifications on tool calls, sampling, elicitation.
+- Resource templates and prompts. (Fixed-URI resources and
+  `subscriptions/listen` are supported; the stream polls `read`.)
 - Open (non-allowlisted) Client ID Metadata Documents.
 - Per-IP rate limiting; rate limiting of the MCP endpoint itself.
 - Confidential clients with client secrets.

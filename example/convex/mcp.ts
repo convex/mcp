@@ -28,6 +28,14 @@ export const mcp: McpServer<Id<"users">> = new McpServer(components.mcp, {
     "todos:read": "See your todo lists, including ones shared with you",
     "todos:write": "Add, complete and delete todos on lists you can edit",
   },
+  resources: {
+    lists: {
+      uri: "todos://lists",
+      description: "The todo lists the user can see. Subscribe to hear when they change.",
+      scope: "todos:read",
+      read: (ctx, user) => ctx.runQuery(internal.mcpFunctions.lists, { user }),
+    },
+  },
   tools: {
     list_lists: tool({
       description:
