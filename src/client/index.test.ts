@@ -407,3 +407,80 @@ describe("GET /mcp guide", () => {
     expect(open.guide()).toContain("secret_tool");
   });
 });
+
+describe("resources and subscriptions/listen", () => {
+  const modern = "2026-07-28";
+  const meta = {
+    "io.modelcontextprotocol/protocolVersion": modern,
+    "io.modelcontextprotocol/clientCapabilities": {},
+  };
+  const listen = (s: McpServer, c: any, uris: string[], signal?: AbortSignal) =>
+    s.handleMcp(
+      c,
+      new Request("https://site.example/mcp", {
+        method: "POST",
+        signal,
+        headers: {
+          Authorization: "Bearer key",
+          "MCP-Protocol-Version": modern,
+          "Mcp-Method": "subscriptions/listen",
+        },
+        body: JSON.stringify(
+          rpc("subscriptions/listen", { _meta: meta, notifications: { resourceSubscriptions: uris } }),
+        ),
+      }),
+    );
+  const withResources = (read: () => Promise<unknown>, maxDurationMs = 100) =>
+    new McpServer(components.mcp, {
+      name: "test",
+      version: "1",
+      consentUrl: "https://app.example/connect",
+      siteUrl: "https://site.example",
+      scopes: { read: "Read", write: "Write" },
+      tools: {},
+      resources: {
+        open: { uri: "todos://open", description: "Open todos", scope: "read", read },
+        admin: { uri: "todos://admin", description: "Admin", scope: "write", read },
+      },
+      subscriptions: { pollMs: 5, maxDurationMs },
+    });
+  const messages = async (res: Response) =>
+    (await res.text())
+      .split("\n")
+      .filter((l) => l.startsWith("data: "))
+      .map((l) => JSON.parse(l.slice(6)));
+
+  test("notifies once per change, only for URIs the scopes allow", async () => {
+    let n = 0;
+    const s = withResources(async () => ({ count: Math.min(n++, 2) }));
+    const res = await listen(s, ctx(["read"]), ["todos://open", "todos://admin", "nope://x"]);
+    expect(res.headers.get("Content-Type")).toBe("text/event-stream");
+    const [ack, ...rest] = await messages(res);
+    expect(ack.params.notifications).toEqual({ resourceSubscriptions: ["todos://open"] });
+    expect(rest.map((m) => m.method)).toEqual([
+      "notifications/resources/updated",
+      "notifications/resources/updated",
+      undefined, // the result that closes the subscription
+    ]);
+    expect(rest.at(-1).result.resultType).toBe("complete");
+  });
+
+  test("ends the stream when the connection is revoked", async () => {
+    const c = ctx();
+    const valid = await c.runQuery();
+    c.runQuery = vi.fn().mockResolvedValueOnce(valid).mockResolvedValue(null);
+    const read = vi.fn(async () => 1);
+    const res = await listen(withResources(read, 60_000), c, ["todos://open"]);
+    expect((await messages(res)).at(-1).result.resultType).toBe("complete");
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+
+  test("stops reading after the agent disconnects", async () => {
+    const read = vi.fn(async () => 1);
+    const agent = new AbortController();
+    const res = await listen(withResources(read, 60_000), ctx(), ["todos://open"], agent.signal);
+    agent.abort();
+    expect((await messages(res)).at(-1).result.resultType).toBe("complete");
+    expect(read).toHaveBeenCalledTimes(1);
+  });
+});
