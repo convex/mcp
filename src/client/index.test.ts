@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { ConvexError, v } from "convex/values";
-import { McpServer, callToolResult, tool } from "./index.js";
+import { McpServer, callToolResult, tool, uiResource } from "./index.js";
+import type { JsonRpcResponse, MethodResults, ResourceDefinition } from "./index.js";
 import { components } from "./setup.test.js";
 
 function server(tools: ConstructorParameters<typeof McpServer>[1]["tools"]) {
@@ -483,4 +484,144 @@ describe("resources and subscriptions/listen", () => {
     expect((await messages(res)).at(-1).result.resultType).toBe("complete");
     expect(read).toHaveBeenCalledTimes(1);
   });
+});
+
+describe("MCP Apps UI resources", () => {
+  const page = "<!doctype html><title>Lists</title>";
+  const ui = { csp: { connectDomains: ["https://api.example"] }, prefersBorder: true };
+  const lists = uiResource({
+    uri: "ui://todos/lists",
+    description: "Shows the user's lists",
+    scope: "read",
+    ui,
+    html: () => page,
+  });
+  const withResources = (resources: Record<string, ResourceDefinition>, tools = {}) =>
+    new McpServer(components.mcp, { ...server(tools).options, resources });
+  const modern = async (s: McpServer, c: any, method: string, params: { uri?: string } = {}) => {
+    const res = await s.handleMcp(
+      c,
+      new Request("https://site.example/mcp", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer key",
+          "MCP-Protocol-Version": "2026-07-28",
+          "Mcp-Method": method,
+          ...(params.uri ? { "Mcp-Name": params.uri } : {}),
+        },
+        body: JSON.stringify(
+          rpc(method, {
+            ...params,
+            _meta: {
+              "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+              "io.modelcontextprotocol/clientCapabilities": {},
+            },
+          }),
+        ),
+      }),
+    );
+    return await res.json();
+  };
+
+  test("serves the page and its settings on both protocols", async () => {
+    const s = withResources({ lists });
+    const content = { uri: lists.uri, mimeType: "text/html;profile=mcp-app", text: page, _meta: { ui } };
+    const listed = await call(s, ctx(), rpc("resources/list"));
+    expect(listed.body.result.resources).toEqual([
+      {
+        uri: lists.uri,
+        name: "lists",
+        description: "Shows the user's lists",
+        mimeType: "text/html;profile=mcp-app",
+        _meta: { ui },
+      },
+    ]);
+    const legacy = await call(s, ctx(), rpc("resources/read", { uri: lists.uri }));
+    expect(legacy.body.result).toEqual({ contents: [content] });
+
+    const read: JsonRpcResponse<MethodResults["resources/read"]> = await modern(
+      s,
+      ctx(),
+      "resources/read",
+      { uri: lists.uri },
+    );
+    if ("error" in read) throw new Error(read.error.message);
+    expect(read.result).toMatchObject({
+      resultType: "complete",
+      contents: [content],
+      ttlMs: expect.any(Number),
+      cacheScope: "private",
+    });
+  });
+
+  test("advertises MCP Apps only when there is a UI resource", async () => {
+    const data = { uri: "todos://open", description: "Open todos", read: async () => [] };
+    const capabilities = async (s: McpServer) =>
+      (await call(s, ctx(), rpc("initialize", { protocolVersion: "2025-06-18" }))).body.result
+        .capabilities;
+    const extensions = {
+      "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+    };
+    expect(await capabilities(withResources({ lists }))).toMatchObject({ extensions });
+    expect(await capabilities(withResources({ data }))).not.toHaveProperty("extensions");
+    expect((await modern(withResources({ lists }), ctx(), "server/discover")).result).toMatchObject({
+      capabilities: { extensions },
+    });
+  });
+
+  test("hides a resource outside the connection's scopes", async () => {
+    const s = withResources({ lists });
+    const c = ctx(["write"]);
+    expect((await call(s, c, rpc("resources/list"))).body.result.resources).toEqual([]);
+    const legacy = await call(s, c, rpc("resources/read", { uri: lists.uri }));
+    expect(legacy.body.error.code).toBe(-32002);
+    const read = await modern(s, c, "resources/read", { uri: lists.uri });
+    expect(read.error.code).toBe(-32602);
+  });
+
+  test("passes on ConvexError messages and hides other errors", async () => {
+    const failing = (error: Error) =>
+      uiResource({ ...lists, html: () => { throw error; } });
+    const read = async (error: Error) =>
+      (await call(withResources({ lists: failing(error) }), ctx(), rpc("resources/read", { uri: lists.uri })))
+        .body.error;
+    expect(await read(new ConvexError("Plan expired"))).toEqual({ code: -32603, message: "Plan expired" });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    expect((await read(new Error("secret"))).message).not.toContain("secret");
+    log.mockRestore();
+  });
+
+  test("requires a ui:// URI", () => {
+    expect(() => uiResource({ ...lists, uri: "https://example.com", html: () => page })).toThrow(/ui:\/\//);
+  });
+
+  test("lint reports a tool whose UI can't load", () => {
+    const show = (scope: string, resourceUri: string) =>
+      withResources(
+        { lists },
+        {
+          show: tool({
+            description: "Show lists",
+            scope,
+            annotations: { readOnlyHint: true },
+            meta: { ui: { resourceUri } },
+            handler: async () => "ok",
+          }),
+        },
+      ).lint();
+    expect(show("read", lists.uri)).toEqual([]);
+    expect(show("read", "ui://todos/typo")).toEqual([expect.stringContaining("not in `resources`")]);
+    expect(show("write", lists.uri)).toContainEqual(expect.stringContaining('requires the scope "read"'));
+  });
+});
+
+test("a resource with a mimeType sends its text unquoted", async () => {
+  const s = new McpServer(components.mcp, {
+    ...server({}).options,
+    resources: {
+      notes: { uri: "notes://today", description: "Notes", mimeType: "text/markdown", read: () => "# Hi" },
+    },
+  });
+  const r = await call(s, ctx(), rpc("resources/read", { uri: "notes://today" }));
+  expect(r.body.result.contents[0]).toMatchObject({ mimeType: "text/markdown", text: "# Hi" });
 });

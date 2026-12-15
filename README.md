@@ -334,6 +334,47 @@ with `notifications/resources/updated` when a value changes. It then calls
   When an agent disconnects, the stream stops at its next poll.
 - Clients on older protocol versions can list and read, not subscribe.
 
+## Show a UI for a tool's results
+
+Claude and ChatGPT can show an HTML page in the chat in place of a tool's
+plain result. This is the [MCP Apps](https://github.com/modelcontextprotocol/ext-apps)
+extension. Declare the page with `uiResource` and link a tool to it:
+
+```ts
+import { McpServer, tool, uiResource } from "@convex-dev/mcp";
+
+resources: {
+  lists_view: uiResource({
+    uri: "ui://todos/lists",
+    description: "Shows the user's todo lists.",
+    scope: "todos:read",
+    html: () => listsPage, // a complete HTML document, as a string
+    ui: { csp: { resourceDomains: ["https://cdn.example.com"] } },
+  }),
+},
+tools: {
+  list_lists: tool({
+    description: "List the user's todo lists.",
+    scope: "todos:read",
+    annotations: { readOnlyHint: true },
+    meta: { ui: { resourceUri: "ui://todos/lists" } },
+    handler: (ctx, _args, user) =>
+      ctx.runQuery(internal.mcpFunctions.lists, { user }),
+  }),
+},
+```
+
+The host loads the page in a sandboxed iframe and sends it the tool's result
+with `postMessage`. Use the `App` class from `@modelcontextprotocol/ext-apps`
+in the page to receive it.
+
+- The host blocks every network origin you don't list in `ui.csp`. A page with
+  its scripts and styles inline needs no `csp`.
+- Agents that can't show UI still get the tool's normal result.
+- `html` receives the verified user, like a tool handler.
+- `lint()` reports a tool linked to a missing resource, or to one that needs a
+  scope the tool doesn't.
+
 ## Authorization
 
 The component authenticates the connection and gives your tool the verified

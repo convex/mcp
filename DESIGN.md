@@ -81,6 +81,23 @@ export const { getAuthRequest, authorize, listConnections, revokeConnection,
 - `userId` is always from the verified token; tool handlers never trust
   arguments for identity.
 
+## Resources
+
+`resources` holds data an agent can read and subscribe to, and MCP Apps UIs.
+Both are a `ResourceDefinition` with a fixed URI, an optional scope and a
+`read` function, so listing, scopes, errors and subscriptions have one code
+path. `uiResource()` builds one whose `read` returns HTML: it requires a
+`ui://` URI, sets the MIME type to `text/html;profile=mcp-app`, and puts the
+`csp`, `permissions`, `domain` and `prefersBorder` settings in `_meta.ui`.
+
+- The settings are sent on the `resources/list` entry, which hosts can review
+  when they connect, and on the `resources/read` content, which takes
+  precedence.
+- A resource outside the connection's scopes is reported as not found.
+- Not found is `-32602` on 2026-07-28 and `-32002` on earlier versions.
+- The `io.modelcontextprotocol/ui` extension is advertised only when the
+  server declares a UI resource.
+
 ## Protocol
 
 - **Dual-era.** Requests carrying `_meta["io.modelcontextprotocol/protocolVersion"]`
@@ -95,7 +112,8 @@ export const { getAuthRequest, authorize, listConnections, revokeConnection,
   with `application/json`; POSTs carrying only notifications/responses get
   `202` with no body. GET/DELETE `/mcp` → 405 (no server-initiated SSE).
 - Methods: `initialize`, `notifications/initialized`, `ping`, `tools/list`,
-  `tools/call`. Capabilities advertised: `tools` only.
+  `tools/call`; `resources/list` and `resources/read` when the server declares
+  resources. `subscriptions/listen` is 2026-07-28 only.
 - Protocol version negotiation: echo the client's version if supported
   (2025-03-26, 2025-06-18, 2025-11-25) else our latest. A missing
   `MCP-Protocol-Version` header means 2025-03-26; an unsupported one → 400.

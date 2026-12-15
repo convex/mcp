@@ -24,8 +24,20 @@ import type { ComponentApi } from "../component/_generated/component.js";
 import { randomToken, sha256Base64Url, sha256Hex, TOKEN_PREFIX } from "../shared.js";
 import { checkValue, toJsonSchema, toJsonValue, toObjectValidator } from "./schema.js";
 import type { JSONSchema } from "./schema.js";
+import type {
+  CallToolResult,
+  JsonRpcFailure,
+  JsonRpcSuccess,
+  ListedResource,
+  ListedTool,
+  ResourceContent,
+  ToolAnnotations,
+  ToolMeta,
+  UiResourceSettings,
+} from "./wire.js";
 
 export { toJsonSchema, checkValue } from "./schema.js";
+export type * from "./wire.js";
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -78,34 +90,6 @@ export function vMcpUser<UserId extends GenericValidator = VString<string>>(
   });
 }
 
-/** https://modelcontextprotocol.io/specification/2025-11-25/server/tools */
-export type ToolAnnotations = {
-  title?: string;
-  readOnlyHint?: boolean;
-  destructiveHint?: boolean;
-  idempotentHint?: boolean;
-  openWorldHint?: boolean;
-};
-
-export type ContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string }
-  | { type: "audio"; data: string; mimeType: string }
-  | {
-      type: "resource_link";
-      uri: string;
-      name: string;
-      description?: string;
-      mimeType?: string;
-    };
-
-export type CallToolResult = {
-  content: ContentBlock[];
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
-  _meta?: Record<string, unknown>;
-};
-
 const RESULT = Symbol("mcpCallToolResult");
 
 /**
@@ -138,7 +122,7 @@ export type ToolDefinition<
    * `io.modelcontextprotocol/`) are protocol-owned. For example,
    * `{ "com.example/category": "reports" }`.
    */
-  meta?: Record<string, unknown>;
+  meta?: ToolMeta;
   /**
    * OAuth scope required to see and call this tool. Must be one of the
    * server's `scopes`. Tools without a scope are available to every
@@ -197,8 +181,38 @@ export type ResourceDefinition<UserId extends string = string> = {
    * when the value changes, so keep it a cheap, deterministic read: a
    * timestamp or random ID in the value counts as a change.
    */
-  read: (ctx: ToolCtx, user: McpUser<UserId>) => Promise<unknown>;
+  read: (ctx: ToolCtx, user: McpUser<UserId>) => unknown;
+  /** Without this, text from `read` is sent as a quoted JSON string. */
+  mimeType?: string;
+  meta?: Record<string, unknown>;
 };
+
+export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+const MCP_APPS_EXTENSION = "io.modelcontextprotocol/ui";
+
+/**
+ * An HTML page that agent apps show for a tool's result (MCP Apps). Link a
+ * tool to it with `meta: { ui: { resourceUri } }`.
+ */
+export function uiResource<UserId extends string = string>({
+  html,
+  ui,
+  ...rest
+}: Pick<ResourceDefinition<UserId>, "uri" | "title" | "description" | "scope"> & {
+  /** Returns a complete HTML5 document. */
+  html: (ctx: ToolCtx, user: McpUser<UserId>) => string | Promise<string>;
+  ui?: UiResourceSettings;
+}): ResourceDefinition<UserId> {
+  if (!rest.uri.startsWith("ui://")) {
+    throw new Error(`UI resource URI "${rest.uri}" must start with ui://`);
+  }
+  return {
+    ...rest,
+    read: html,
+    mimeType: MCP_APP_MIME_TYPE,
+    ...(ui ? { meta: { ui } } : {}),
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Server
@@ -291,7 +305,9 @@ const META = "io.modelcontextprotocol/";
 // JSON-RPC error codes defined by MCP 2026-07-28.
 const HEADER_MISMATCH = -32020;
 const UNSUPPORTED_PROTOCOL_VERSION = -32022;
-const TOOLS_LIST_TTL_MS = 5 * 60_000;
+// MCP 2026-07-28 replaced this code with -32602.
+const LEGACY_RESOURCE_NOT_FOUND = -32002;
+const LIST_TTL_MS = 5 * 60_000;
 const DEFAULT_POLL_MS = 2_000;
 const DEFAULT_STREAM_MS = 10 * 60_000;
 const KEEPALIVE_MS = 15_000;
@@ -315,7 +331,7 @@ type CompiledTool = {
   definition: ToolDefinition<any, any, any>;
   args: GenericValidator;
   returns?: GenericValidator;
-  listing: Record<string, unknown>;
+  listing: ListedTool;
 };
 
 export class McpServer<UserId extends string = string> {
@@ -585,6 +601,18 @@ export class McpServer<UserId extends string = string> {
           `Tool "${t.name}" is read-only but requires the write-like scope "${d.scope}"; read-only connections can't use it.`,
         );
       }
+      const uri = d.meta?.ui?.resourceUri;
+      if (uri === undefined) continue;
+      const resource = this.resources.get(uri);
+      if (!resource) {
+        findings.push(
+          `Tool "${t.name}" links to the UI resource "${uri}", which is not in \`resources\`, so hosts can't show it.`,
+        );
+      } else if (resource.scope && resource.scope !== d.scope) {
+        findings.push(
+          `Tool "${t.name}" links to the UI resource "${uri}", which requires the scope "${resource.scope}"; connections without it can call the tool but not load its UI.`,
+        );
+      }
     }
     return findings;
   }
@@ -706,13 +734,13 @@ export class McpServer<UserId extends string = string> {
           ...(this.options.instructions
             ? { instructions: this.options.instructions }
             : {}),
-          ttlMs: TOOLS_LIST_TTL_MS,
+          ttlMs: LIST_TTL_MS,
           cacheScope: "public",
         });
       case "tools/list":
         return result({
           tools: this.listTools(user),
-          ttlMs: TOOLS_LIST_TTL_MS,
+          ttlMs: LIST_TTL_MS,
           // The list depends on the caller's scopes.
           cacheScope: "private",
         });
@@ -728,14 +756,18 @@ export class McpServer<UserId extends string = string> {
         if (!this.resources.size) break;
         return result({
           resources: this.listResources(user),
-          ttlMs: TOOLS_LIST_TTL_MS,
+          ttlMs: LIST_TTL_MS,
           cacheScope: "private",
         });
       case "resources/read": {
         if (!this.resources.size) break;
         const read = await this.readResource(ctx, params.uri, user);
-        if (read.error) return json(rpcError(id, read.error.code, read.error.message), 200);
-        return result({ ...read, ttlMs: 0, cacheScope: "private" });
+        if (!read) {
+          return json(rpcError(id, -32602, `Resource not found: ${String(params.uri)}`), 200);
+        }
+        if (read.error) return json(rpcError(id, -32603, read.error), 200);
+        // ChatGPT shows an error instead of the UI if either cache field is missing.
+        return result({ contents: [read.content], ttlMs: 0, cacheScope: "private" });
       }
       case "subscriptions/listen":
         if (!this.resources.size) break;
@@ -830,7 +862,11 @@ export class McpServer<UserId extends string = string> {
       case "resources/read": {
         if (!this.resources.size) break;
         const read = await this.readResource(ctx, p.uri, user);
-        return read.error ? rpcError(id, read.error.code, read.error.message) : rpcResult(id, read);
+        if (!read) {
+          return rpcError(id, LEGACY_RESOURCE_NOT_FOUND, `Resource not found: ${String(p.uri)}`);
+        }
+        if (read.error) return rpcError(id, -32603, read.error);
+        return rpcResult(id, { contents: [read.content] });
       }
     }
     return rpcError(id, -32601, `Method not found: ${method}`);
@@ -851,10 +887,13 @@ export class McpServer<UserId extends string = string> {
       ...(this.resources.size
         ? { resources: { listChanged: false, subscribe: modern } }
         : {}),
+      ...([...this.resources.values()].some((r) => r.mimeType === MCP_APP_MIME_TYPE)
+        ? { extensions: { [MCP_APPS_EXTENSION]: { mimeTypes: [MCP_APP_MIME_TYPE] } } }
+        : {}),
     };
   }
 
-  private listResources(user: McpUser<UserId>) {
+  private listResources(user: McpUser<UserId>): ListedResource[] {
     return [...this.resources.values()]
       .filter((r) => this.allowed(r, user))
       .map((r) => ({
@@ -862,7 +901,8 @@ export class McpServer<UserId extends string = string> {
         name: r.name,
         ...(r.title ? { title: r.title } : {}),
         description: r.description,
-        mimeType: "application/json",
+        mimeType: r.mimeType ?? "application/json",
+        ...(r.meta ? { _meta: r.meta } : {}),
       }));
   }
 
@@ -872,31 +912,33 @@ export class McpServer<UserId extends string = string> {
     return found && this.allowed(found, user) ? found : undefined;
   }
 
-  /** `resources/read` result, or a JSON-RPC error to send instead. */
+  /** Null when the resource doesn't exist or the connection's scopes hide it. */
   private async readResource(
     ctx: ToolCtx,
     uri: unknown,
     user: McpUser<UserId>,
   ): Promise<
-    | { contents: { uri: string; mimeType: string; text: string }[]; error?: never }
-    | { error: { code: number; message: string }; contents?: never }
+    { content: ResourceContent; error?: never } | { error: string; content?: never } | null
   > {
     const found = this.resourceFor(uri, user);
-    if (!found) return { error: { code: -32602, message: `Resource not found: ${String(uri)}` } };
+    if (!found) return null;
     try {
       const value = await found.read(ctx, user);
       return {
-        contents: [
-          {
-            uri: found.uri,
-            mimeType: "application/json",
-            text: JSON.stringify(toJsonValue(value) ?? null),
-          },
-        ],
+        content: {
+          uri: found.uri,
+          mimeType: found.mimeType ?? "application/json",
+          text:
+            found.mimeType && typeof value === "string"
+              ? value
+              : JSON.stringify(toJsonValue(value) ?? null),
+          ...(found.meta ? { _meta: found.meta } : {}),
+        },
       };
     } catch (error) {
+      if (error instanceof ConvexError) return { error: convexErrorText(error) };
       console.error(`MCP resource "${found.name}" failed`, error);
-      return { error: { code: -32603, message: "Reading the resource failed" } };
+      return { error: "Reading the resource failed" };
     }
   }
 
@@ -921,7 +963,7 @@ export class McpServer<UserId extends string = string> {
     const seen = new Map<string, string>();
     for (const uri of requested.slice(0, MAX_SUBSCRIBED_URIS)) {
       const read = await this.readResource(ctx, uri, user);
-      if (read.contents) seen.set(uri as string, read.contents[0].text);
+      if (read?.content) seen.set(read.content.uri, read.content.text);
     }
 
     const pollMs = this.options.subscriptions?.pollMs ?? DEFAULT_POLL_MS;
@@ -952,7 +994,7 @@ export class McpServer<UserId extends string = string> {
           const read = await this.readResource(ctx, uri, current);
           // A newly failing read counts as a change: the agent's next
           // `resources/read` shows it the error.
-          const next = read.error ? "" : read.contents[0].text;
+          const next = read?.content?.text ?? "";
           if (next === previous) continue;
           seen.set(uri, next);
           await notify("notifications/resources/updated", { uri });
@@ -1017,10 +1059,7 @@ export class McpServer<UserId extends string = string> {
       value = await t.definition.handler(ctx, checked.value as any, user);
     } catch (error) {
       if (error instanceof ConvexError) {
-        const data = error.data;
-        return errorResult(
-          typeof data === "string" ? data : JSON.stringify(toJsonValue(data)),
-        );
+        return errorResult(convexErrorText(error));
       }
       console.error(`MCP tool "${t.name}" failed`, error);
       return errorResult(`Tool "${t.name}" failed. Please try again later.`);
@@ -1756,11 +1795,19 @@ function errorResult(text: string): CallToolResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
-function rpcResult(id: string | number, result: unknown) {
+function convexErrorText({ data }: ConvexError<any>): string {
+  return typeof data === "string" ? data : JSON.stringify(toJsonValue(data));
+}
+
+function rpcResult<T>(id: string | number, result: T): JsonRpcSuccess<T> {
   return { jsonrpc: "2.0", id, result };
 }
 
-function rpcError(id: string | number | null, code: number, message: string) {
+function rpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+): JsonRpcFailure {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
