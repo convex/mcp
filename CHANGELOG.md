@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `resources`: data agents can read, and subscribe to on MCP 2026-07-28.
+- `uiResource()` declares an MCP Apps UI, an HTML page that hosts show for a
+  tool's results. Link a tool to it with `meta: { ui: { resourceUri } }`.
+- The types of JSON-RPC responses are exported, e.g.
+  `JsonRpcResponse<MethodResults["tools/call"]>`.
+
 ## 0.1.0-alpha.7
 
 - Agent guide (`GET /mcp`) leads with one action: get a sign-in link and

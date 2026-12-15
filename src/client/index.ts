@@ -24,8 +24,20 @@ import type { ComponentApi } from "../component/_generated/component.js";
 import { randomToken, sha256Base64Url, sha256Hex, TOKEN_PREFIX } from "../shared.js";
 import { checkValue, toJsonSchema, toJsonValue, toObjectValidator } from "./schema.js";
 import type { JSONSchema } from "./schema.js";
+import type {
+  CallToolResult,
+  JsonRpcFailure,
+  JsonRpcSuccess,
+  ListedResource,
+  ListedTool,
+  ResourceContent,
+  ToolAnnotations,
+  ToolMeta,
+  UiResourceSettings,
+} from "./wire.js";
 
 export { toJsonSchema, checkValue } from "./schema.js";
+export type * from "./wire.js";
 
 // ---------------------------------------------------------------------------
 // Tool definitions
@@ -78,34 +90,6 @@ export function vMcpUser<UserId extends GenericValidator = VString<string>>(
   });
 }
 
-/** https://modelcontextprotocol.io/specification/2025-11-25/server/tools */
-export type ToolAnnotations = {
-  title?: string;
-  readOnlyHint?: boolean;
-  destructiveHint?: boolean;
-  idempotentHint?: boolean;
-  openWorldHint?: boolean;
-};
-
-export type ContentBlock =
-  | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string }
-  | { type: "audio"; data: string; mimeType: string }
-  | {
-      type: "resource_link";
-      uri: string;
-      name: string;
-      description?: string;
-      mimeType?: string;
-    };
-
-export type CallToolResult = {
-  content: ContentBlock[];
-  structuredContent?: Record<string, unknown>;
-  isError?: boolean;
-  _meta?: Record<string, unknown>;
-};
-
 const RESULT = Symbol("mcpCallToolResult");
 
 /**
@@ -138,7 +122,7 @@ export type ToolDefinition<
    * `io.modelcontextprotocol/`) are protocol-owned. For example,
    * `{ "com.example/category": "reports" }`.
    */
-  meta?: Record<string, unknown>;
+  meta?: ToolMeta;
   /**
    * OAuth scope required to see and call this tool. Must be one of the
    * server's `scopes`. Tools without a scope are available to every
@@ -182,6 +166,55 @@ export function createTool<UserId extends string>() {
 }
 
 // ---------------------------------------------------------------------------
+// Resources
+
+export type ResourceDefinition<UserId extends string = string> = {
+  /** The URI agents read and subscribe to, e.g. "todos://open". */
+  uri: string;
+  title?: string;
+  description: string;
+  /** OAuth scope required to list, read and subscribe. */
+  scope?: string;
+  /**
+   * Returns the resource's current value for this user. Open
+   * `subscriptions/listen` streams call it every `pollMs` and notify the agent
+   * when the value changes, so keep it a cheap, deterministic read: a
+   * timestamp or random ID in the value counts as a change.
+   */
+  read: (ctx: ToolCtx, user: McpUser<UserId>) => unknown;
+  /** Without this, text from `read` is sent as a quoted JSON string. */
+  mimeType?: string;
+  meta?: Record<string, unknown>;
+};
+
+export const MCP_APP_MIME_TYPE = "text/html;profile=mcp-app";
+const MCP_APPS_EXTENSION = "io.modelcontextprotocol/ui";
+
+/**
+ * An HTML page that agent apps show for a tool's result (MCP Apps). Link a
+ * tool to it with `meta: { ui: { resourceUri } }`.
+ */
+export function uiResource<UserId extends string = string>({
+  html,
+  ui,
+  ...rest
+}: Pick<ResourceDefinition<UserId>, "uri" | "title" | "description" | "scope"> & {
+  /** Returns a complete HTML5 document. */
+  html: (ctx: ToolCtx, user: McpUser<UserId>) => string | Promise<string>;
+  ui?: UiResourceSettings;
+}): ResourceDefinition<UserId> {
+  if (!rest.uri.startsWith("ui://")) {
+    throw new Error(`UI resource URI "${rest.uri}" must start with ui://`);
+  }
+  return {
+    ...rest,
+    read: html,
+    mimeType: MCP_APP_MIME_TYPE,
+    ...(ui ? { meta: { ui } } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Server
 
 export type McpServerOptions<UserId extends string = string> = {
@@ -192,6 +225,18 @@ export type McpServerOptions<UserId extends string = string> = {
   /** Guidance for the model on how to use this server's tools. */
   instructions?: string;
   tools: Record<string, ToolDefinition<any, any, UserId>>;
+  /** Values agents can read, and subscribe to for updates, keyed by name. */
+  resources?: Record<string, ResourceDefinition<UserId>>;
+  /** Timing of `subscriptions/listen` streams. */
+  subscriptions?: {
+    /** How often each open stream re-reads its resources. Default 2000. */
+    pollMs?: number;
+    /**
+     * When the server ends a stream, so the agent has to listen again.
+     * Default 10 minutes. Keep it under 30, where Convex stops HTTP actions.
+     */
+    maxDurationMs?: number;
+  };
   /**
    * Your app's consent page. Users are sent to `${consentUrl}?request=<id>`;
    * the page signs them in, shows `getAuthRequest`, and calls `authorize`.
@@ -260,7 +305,14 @@ const META = "io.modelcontextprotocol/";
 // JSON-RPC error codes defined by MCP 2026-07-28.
 const HEADER_MISMATCH = -32020;
 const UNSUPPORTED_PROTOCOL_VERSION = -32022;
-const TOOLS_LIST_TTL_MS = 5 * 60_000;
+// MCP 2026-07-28 replaced this code with -32602.
+const LEGACY_RESOURCE_NOT_FOUND = -32002;
+const LIST_TTL_MS = 5 * 60_000;
+const DEFAULT_POLL_MS = 2_000;
+const DEFAULT_STREAM_MS = 10 * 60_000;
+const KEEPALIVE_MS = 15_000;
+// Bounds the function calls one stream makes per poll.
+const MAX_SUBSCRIBED_URIS = 20;
 
 const AUTH_REQUEST_TTL_MS = 10 * 60_000;
 const CODE_TTL_MS = 60_000;
@@ -279,11 +331,16 @@ type CompiledTool = {
   definition: ToolDefinition<any, any, any>;
   args: GenericValidator;
   returns?: GenericValidator;
-  listing: Record<string, unknown>;
+  listing: ListedTool;
 };
 
 export class McpServer<UserId extends string = string> {
   private readonly tools: Map<string, CompiledTool>;
+  /** Keyed by URI. */
+  private readonly resources = new Map<
+    string,
+    ResourceDefinition<UserId> & { name: string }
+  >();
   readonly path: string;
   private warned = false;
 
@@ -292,6 +349,17 @@ export class McpServer<UserId extends string = string> {
     public options: McpServerOptions<UserId>,
   ) {
     this.path = normalizePath(options.path ?? "/mcp");
+    for (const [name, definition] of Object.entries(options.resources ?? {})) {
+      if (definition.scope && !options.scopes?.[definition.scope]) {
+        throw new Error(
+          `Resource "${name}" requires scope "${definition.scope}", which is not in \`scopes\``,
+        );
+      }
+      if (this.resources.has(definition.uri)) {
+        throw new Error(`Duplicate MCP resource URI "${definition.uri}"`);
+      }
+      this.resources.set(definition.uri, { name, ...definition });
+    }
     this.tools = new Map();
     for (const [name, definition] of Object.entries(options.tools)) {
       if (!/^[A-Za-z0-9_.-]{1,128}$/.test(name)) {
@@ -533,6 +601,18 @@ export class McpServer<UserId extends string = string> {
           `Tool "${t.name}" is read-only but requires the write-like scope "${d.scope}"; read-only connections can't use it.`,
         );
       }
+      const uri = d.meta?.ui?.resourceUri;
+      if (uri === undefined) continue;
+      const resource = this.resources.get(uri);
+      if (!resource) {
+        findings.push(
+          `Tool "${t.name}" links to the UI resource "${uri}", which is not in \`resources\`, so hosts can't show it.`,
+        );
+      } else if (resource.scope && resource.scope !== d.scope) {
+        findings.push(
+          `Tool "${t.name}" links to the UI resource "${uri}", which requires the scope "${resource.scope}"; connections without it can call the tool but not load its UI.`,
+        );
+      }
     }
     return findings;
   }
@@ -650,17 +730,17 @@ export class McpServer<UserId extends string = string> {
       case "server/discover":
         return result({
           supportedVersions: PROTOCOL_VERSIONS,
-          capabilities: this.capabilities,
+          capabilities: this.capabilities(true),
           ...(this.options.instructions
             ? { instructions: this.options.instructions }
             : {}),
-          ttlMs: TOOLS_LIST_TTL_MS,
+          ttlMs: LIST_TTL_MS,
           cacheScope: "public",
         });
       case "tools/list":
         return result({
           tools: this.listTools(user),
-          ttlMs: TOOLS_LIST_TTL_MS,
+          ttlMs: LIST_TTL_MS,
           // The list depends on the caller's scopes.
           cacheScope: "private",
         });
@@ -672,9 +752,28 @@ export class McpServer<UserId extends string = string> {
         if (!this.allowed(t, user)) return this.insufficientScope(t.definition.scope!);
         return result(await this.callTool(ctx, t, params.arguments ?? {}, user));
       }
-      default:
-        return json(rpcError(id, -32601, `Method not found: ${method}`), 404);
+      case "resources/list":
+        if (!this.resources.size) break;
+        return result({
+          resources: this.listResources(user),
+          ttlMs: LIST_TTL_MS,
+          cacheScope: "private",
+        });
+      case "resources/read": {
+        if (!this.resources.size) break;
+        const read = await this.readResource(ctx, params.uri, user);
+        if (!read) {
+          return json(rpcError(id, -32602, `Resource not found: ${String(params.uri)}`), 200);
+        }
+        if (read.error) return json(rpcError(id, -32603, read.error), 200);
+        // ChatGPT shows an error instead of the UI if either cache field is missing.
+        return result({ contents: [read.content], ttlMs: 0, cacheScope: "private" });
+      }
+      case "subscriptions/listen":
+        if (!this.resources.size) break;
+        return this.listen(ctx, request, id, params, user);
     }
+    return json(rpcError(id, -32601, `Method not found: ${method}`), 404);
   }
 
   /** MCP 2025-03-26 through 2025-11-25 (initialize-based, stateless here). */
@@ -738,7 +837,7 @@ export class McpServer<UserId extends string = string> {
             : LATEST_LEGACY_VERSION;
         return rpcResult(id, {
           protocolVersion,
-          capabilities: this.capabilities,
+          capabilities: this.capabilities(false),
           serverInfo: this.serverInfo,
           ...(this.options.instructions
             ? { instructions: this.options.instructions }
@@ -757,9 +856,20 @@ export class McpServer<UserId extends string = string> {
         }
         return rpcResult(id, await this.callTool(ctx, t, p.arguments ?? {}, user));
       }
-      default:
-        return rpcError(id, -32601, `Method not found: ${method}`);
+      case "resources/list":
+        if (!this.resources.size) break;
+        return rpcResult(id, { resources: this.listResources(user) });
+      case "resources/read": {
+        if (!this.resources.size) break;
+        const read = await this.readResource(ctx, p.uri, user);
+        if (!read) {
+          return rpcError(id, LEGACY_RESOURCE_NOT_FOUND, `Resource not found: ${String(p.uri)}`);
+        }
+        if (read.error) return rpcError(id, -32603, read.error);
+        return rpcResult(id, { contents: [read.content] });
+      }
     }
+    return rpcError(id, -32601, `Method not found: ${method}`);
   }
 
   private get serverInfo() {
@@ -770,8 +880,145 @@ export class McpServer<UserId extends string = string> {
     };
   }
 
-  private get capabilities() {
-    return { tools: { listChanged: false } };
+  /** Only the 2026-07-28 protocol has `subscriptions/listen`. */
+  private capabilities(modern: boolean) {
+    return {
+      tools: { listChanged: false },
+      ...(this.resources.size
+        ? { resources: { listChanged: false, subscribe: modern } }
+        : {}),
+      ...([...this.resources.values()].some((r) => r.mimeType === MCP_APP_MIME_TYPE)
+        ? { extensions: { [MCP_APPS_EXTENSION]: { mimeTypes: [MCP_APP_MIME_TYPE] } } }
+        : {}),
+    };
+  }
+
+  private listResources(user: McpUser<UserId>): ListedResource[] {
+    return [...this.resources.values()]
+      .filter((r) => this.allowed(r, user))
+      .map((r) => ({
+        uri: r.uri,
+        name: r.name,
+        ...(r.title ? { title: r.title } : {}),
+        description: r.description,
+        mimeType: r.mimeType ?? "application/json",
+        ...(r.meta ? { _meta: r.meta } : {}),
+      }));
+  }
+
+  /** The resource at `uri`, if it exists and this connection's scopes allow it. */
+  private resourceFor(uri: unknown, user: McpUser<UserId>) {
+    const found = typeof uri === "string" ? this.resources.get(uri) : undefined;
+    return found && this.allowed(found, user) ? found : undefined;
+  }
+
+  /** Null when the resource doesn't exist or the connection's scopes hide it. */
+  private async readResource(
+    ctx: ToolCtx,
+    uri: unknown,
+    user: McpUser<UserId>,
+  ): Promise<
+    { content: ResourceContent; error?: never } | { error: string; content?: never } | null
+  > {
+    const found = this.resourceFor(uri, user);
+    if (!found) return null;
+    try {
+      const value = await found.read(ctx, user);
+      return {
+        content: {
+          uri: found.uri,
+          mimeType: found.mimeType ?? "application/json",
+          text:
+            found.mimeType && typeof value === "string"
+              ? value
+              : JSON.stringify(toJsonValue(value) ?? null),
+          ...(found.meta ? { _meta: found.meta } : {}),
+        },
+      };
+    } catch (error) {
+      if (error instanceof ConvexError) return { error: convexErrorText(error) };
+      console.error(`MCP resource "${found.name}" failed`, error);
+      return { error: "Reading the resource failed" };
+    }
+  }
+
+  /**
+   * `subscriptions/listen`: an SSE response that sends
+   * `notifications/resources/updated` when a resource's value changes. HTTP
+   * actions can't subscribe to queries, so this re-reads on a timer.
+   */
+  private async listen(
+    ctx: ToolCtx,
+    request: Request,
+    id: string | number,
+    params: Record<string, unknown>,
+    user: McpUser<UserId>,
+  ): Promise<Response> {
+    const filter = isObject(params.notifications) ? params.notifications : {};
+    const requested = Array.isArray(filter.resourceSubscriptions)
+      ? [...new Set(filter.resourceSubscriptions)]
+      : [];
+    // The last value sent or seen for each accepted URI. URIs that are
+    // unknown, out of scope or unreadable are left out of the acknowledgment.
+    const seen = new Map<string, string>();
+    for (const uri of requested.slice(0, MAX_SUBSCRIBED_URIS)) {
+      const read = await this.readResource(ctx, uri, user);
+      if (read?.content) seen.set(read.content.uri, read.content.text);
+    }
+
+    const pollMs = this.options.subscriptions?.pollMs ?? DEFAULT_POLL_MS;
+    const maxMs = this.options.subscriptions?.maxDurationMs ?? DEFAULT_STREAM_MS;
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = writable.getWriter();
+    const encoder = new TextEncoder();
+    const subscription = { [`${META}subscriptionId`]: id };
+    const send = (message: unknown) =>
+      writer.write(encoder.encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`));
+    const notify = (method: string, body: Record<string, unknown>) =>
+      send({ jsonrpc: "2.0", method, params: { _meta: subscription, ...body } });
+
+    const pump = async () => {
+      await notify("notifications/subscriptions/acknowledged", {
+        notifications: seen.size ? { resourceSubscriptions: [...seen.keys()] } : {},
+      });
+      const end = Date.now() + maxMs;
+      let lastWrite = Date.now();
+      while (seen.size && Date.now() < end) {
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+        // Convex aborts `request.signal` when the agent disconnects.
+        if (request.signal?.aborted) break;
+        // Revoking the connection or expiring its token ends the stream.
+        const current = await this.authenticate(ctx, request);
+        if (!current) break;
+        for (const [uri, previous] of seen) {
+          const read = await this.readResource(ctx, uri, current);
+          // A newly failing read counts as a change: the agent's next
+          // `resources/read` shows it the error.
+          const next = read?.content?.text ?? "";
+          if (next === previous) continue;
+          seen.set(uri, next);
+          await notify("notifications/resources/updated", { uri });
+          lastWrite = Date.now();
+        }
+        if (Date.now() - lastWrite >= KEEPALIVE_MS) {
+          await writer.write(encoder.encode(": keepalive\n\n"));
+          lastWrite = Date.now();
+        }
+      }
+      await send(rpcResult(id, { resultType: "complete", _meta: subscription }));
+      await writer.close();
+    };
+    // Not awaited: the Response has to be returned for the agent to read it.
+    void pump().catch((error) => writer.abort(error).catch(() => {}));
+
+    return new Response(readable, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+      },
+    });
   }
 
   /** Tools visible to this connection, in definition order (deterministic). */
@@ -785,8 +1032,9 @@ export class McpServer<UserId extends string = string> {
     return typeof name === "string" ? this.tools.get(name) : undefined;
   }
 
-  private allowed(t: CompiledTool, user: McpUser<UserId>) {
-    return !t.definition.scope || user.scopes.includes(t.definition.scope);
+  private allowed(item: CompiledTool | ResourceDefinition<UserId>, user: McpUser<UserId>) {
+    const scope = "definition" in item ? item.definition.scope : item.scope;
+    return !scope || user.scopes.includes(scope);
   }
 
   private insufficientScope(scope: string) {
@@ -811,10 +1059,7 @@ export class McpServer<UserId extends string = string> {
       value = await t.definition.handler(ctx, checked.value as any, user);
     } catch (error) {
       if (error instanceof ConvexError) {
-        const data = error.data;
-        return errorResult(
-          typeof data === "string" ? data : JSON.stringify(toJsonValue(data)),
-        );
+        return errorResult(convexErrorText(error));
       }
       console.error(`MCP tool "${t.name}" failed`, error);
       return errorResult(`Tool "${t.name}" failed. Please try again later.`);
@@ -1550,11 +1795,19 @@ function errorResult(text: string): CallToolResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
-function rpcResult(id: string | number, result: unknown) {
+function convexErrorText({ data }: ConvexError<any>): string {
+  return typeof data === "string" ? data : JSON.stringify(toJsonValue(data));
+}
+
+function rpcResult<T>(id: string | number, result: T): JsonRpcSuccess<T> {
   return { jsonrpc: "2.0", id, result };
 }
 
-function rpcError(id: string | number | null, code: number, message: string) {
+function rpcError(
+  id: string | number | null,
+  code: number,
+  message: string,
+): JsonRpcFailure {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
