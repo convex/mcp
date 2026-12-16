@@ -54,6 +54,66 @@ describe("MCP server in an app", () => {
     );
   });
 
+  describe("/mcp/oauth/authorize", () => {
+    const callback = "https://agent.example/cb";
+
+    async function authorizeWith(t: T, overrides: Record<string, string | undefined>) {
+      const registered = await t.fetch("/mcp/oauth/register", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ redirect_uris: [callback] }),
+      });
+      expect(registered.status).toBe(201);
+      const { client_id } = await registered.json();
+      const params = {
+        client_id,
+        redirect_uri: callback,
+        response_type: "code",
+        code_challenge: "a".repeat(43),
+        code_challenge_method: "S256",
+        ...overrides,
+      };
+      const query = new URLSearchParams(
+        Object.entries(params).filter((e): e is [string, string] => e[1] !== undefined),
+      );
+      return () => t.fetch(`/mcp/oauth/authorize?${query}`, { redirect: "manual" });
+    }
+
+    test.each([
+      ["wrong response_type", { response_type: "nope" }],
+      ["missing PKCE challenge", { code_challenge: undefined }],
+      ["plain PKCE method", { code_challenge_method: "plain" }],
+      ["wrong resource", { resource: "https://other.example/mcp" }],
+      ["unknown scope", { scope: "nope" }],
+    ])("%s shows an error page, not a redirect to the client", async (_name, overrides) => {
+      const authorize = await authorizeWith(initConvexTest(), overrides);
+      const res = await authorize();
+      expect(res.headers.get("Location")).toBeNull();
+      expect(res.status).toBe(400);
+      expect(res.headers.get("Content-Type")).toContain("text/html");
+    });
+
+    test("rate limiting shows an error page, not a redirect to the client", async () => {
+      const authorize = await authorizeWith(initConvexTest(), {});
+      let res = await authorize();
+      for (let i = 0; i < 200 && res.status === 302; i++) {
+        expect(res.headers.get("Location")).not.toContain(callback);
+        res = await authorize();
+      }
+      expect(res.status).toBe(429);
+      expect(res.headers.get("Location")).toBeNull();
+    });
+
+    test("a valid request goes to the consent page", async () => {
+      const authorize = await authorizeWith(initConvexTest(), {});
+      const res = await authorize();
+      expect(res.status).toBe(302);
+      const location = new URL(res.headers.get("Location")!);
+      expect(location.origin).not.toBe(new URL(callback).origin);
+      expect(location.searchParams.get("request")).toMatch(/^mcp_req_/);
+    });
+  });
+
   test("tools and the UI see the same data", async () => {
     const t = initConvexTest();
     const a = await newUser(t);

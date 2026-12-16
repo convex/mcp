@@ -65,7 +65,7 @@ paste:
 Add an MCP server to this Convex app so our users can use it from their AI
 agents (Claude, ChatGPT, Cursor, Claude Code).
 
-1. Add `@convex-dev/mcp@alpha` with this project's package manager (npm,
+1. Add `@convex-dev/mcp` with this project's package manager (npm,
    pnpm, yarn or bun — match the lockfile).
 2. Read node_modules/@convex-dev/mcp/skills/convex-mcp/SKILL.md and its
    references, and follow it: study the app, then propose the MCP tools
@@ -99,7 +99,7 @@ production or real user data.
 ## Installation
 
 ```sh
-npm install @convex-dev/mcp@alpha   # or pnpm add / yarn add / bun add
+npm install @convex-dev/mcp   # or pnpm add / yarn add / bun add
 ```
 
 ```ts

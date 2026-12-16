@@ -6,7 +6,7 @@
   "bugs": {
     "url": "https://github.com/convex/mcp/issues"
   },
-  "version": "0.1.0-alpha.7",
+  "version": "0.1.0",
   "license": "Apache-2.0",
   "keywords": [
     "convex",
