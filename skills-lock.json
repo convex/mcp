@@ -163,12 +163,6 @@
       "skillPath": "skills/convex-performance-audit/SKILL.md",
       "computedHash": "2eaf22b20f74ab39f336b41845b834b8796b6d2b380bc078a1ab54769c3f233c"
     },
-    "convex-quickstart": {
-      "source": "get-convex/agent-skills",
-      "sourceType": "github",
-      "skillPath": "skills/convex-quickstart/SKILL.md",
-      "computedHash": "b1433c157ae613a5583fed0546dca236cb96b5b48e0effee486ecc95baa6bf5b"
-    },
     "convex-reviewer": {
       "source": "get-convex/agent-skills",
       "sourceType": "github",
