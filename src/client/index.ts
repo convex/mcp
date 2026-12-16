@@ -909,7 +909,8 @@ export class McpServer<UserId extends string = string> {
     const q = new URL(request.url).searchParams;
     const clientId = q.get("client_id");
     const redirectUri = q.get("redirect_uri");
-    // Until client_id and redirect_uri are verified, never redirect.
+    // Anyone can register a client with any redirect_uri, so errors before
+    // consent must never redirect there (RFC 9700 §4.11.2).
     if (!clientId) return htmlError("Missing client_id");
     const client = await this.resolveClient(ctx, clientId);
     if (!client) return htmlError("Unknown client");
@@ -924,32 +925,23 @@ export class McpServer<UserId extends string = string> {
       return htmlError("redirect_uri is not registered for this client");
     }
     const state = q.get("state") ?? undefined;
-    const fail = (error: string, description: string) =>
-      redirect(
-        withParams(target, {
-          error,
-          error_description: description,
-          state,
-          iss: this.issuer,
-        }),
-      );
 
     if (q.get("response_type") !== "code") {
-      return fail("unsupported_response_type", "response_type must be code");
+      return htmlError("response_type must be code");
     }
     const codeChallenge = q.get("code_challenge");
     if (!codeChallenge || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge)) {
-      return fail("invalid_request", "PKCE code_challenge is required");
+      return htmlError("PKCE code_challenge is required");
     }
     if (q.get("code_challenge_method") !== "S256") {
-      return fail("invalid_request", "code_challenge_method must be S256");
+      return htmlError("code_challenge_method must be S256");
     }
     const resource = q.get("resource");
     if (resource && stripSlash(resource) !== this.resource) {
-      return fail("invalid_target", `resource must be ${this.resource}`);
+      return htmlError(`resource must be ${this.resource}`);
     }
     const scopes = this.parseScopes(q.get("scope"));
-    if (!scopes) return fail("invalid_scope", "Unknown scope requested");
+    if (!scopes) return htmlError("Unknown scope requested");
 
     const requestId = randomToken("mcp_req_", 16);
     const created = await ctx.runMutation(this.component.oauth.createAuthRequest, {
@@ -963,7 +955,7 @@ export class McpServer<UserId extends string = string> {
       ttlMs: AUTH_REQUEST_TTL_MS,
     });
     if (!created.ok) {
-      return fail("temporarily_unavailable", "Too many requests, try again shortly");
+      return htmlError("Too many requests, try again shortly", 429);
     }
     return redirect(withParams(this.options.consentUrl, { request: requestId }));
   }
@@ -1597,11 +1589,11 @@ function redirect(location: string) {
   });
 }
 
-function htmlError(message: string) {
+function htmlError(message: string, status = 400) {
   const escaped = message.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   return new Response(
     `<!doctype html><meta charset="utf-8"><title>Authorization error</title><p>${escaped}</p>`,
-    { status: 400, headers: { "Content-Type": "text/html; charset=utf-8" } },
+    { status, headers: { "Content-Type": "text/html; charset=utf-8" } },
   );
 }
 
