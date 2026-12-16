@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0-alpha.8
+## 0.1.0
 
 - Security: `/oauth/authorize` shows request errors on its own page instead of
   redirecting to the client's `redirect_uri` before the user has seen the
