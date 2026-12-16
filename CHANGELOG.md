@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.0-alpha.8
+
+- Security: `/oauth/authorize` shows request errors on its own page instead of
+  redirecting to the client's `redirect_uri` before the user has seen the
+  consent page (#18). Update to this version and redeploy.
+- Tools can carry app metadata: `tool({ meta })` and
+  `callToolResult({ _meta })` are sent as `_meta`.
+- `getUserId` in `mcp.api()` receives the full ctx of the query, mutation or
+  action being called, so it can read the database.
+
 ## 0.1.0-alpha.7
 
 - Agent guide (`GET /mcp`) leads with one action: get a sign-in link and
