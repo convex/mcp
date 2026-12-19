@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Selective scope approval: `authorize` from `mcp.api()` takes an optional
+  `scopes: string[]` to approve a subset of the scopes the request asked for.
+  The grant, the token response's `scope` and `tools/list` carry only that
+  subset, for redirect and device requests, and refresh keeps it. A scope the
+  request didn't ask for, or an empty list, is refused with a `ConvexError`
+  and nothing is approved. Omitting `scopes` behaves as before.
+  `getAuthRequest` still returns what was requested. Before this, a consent
+  page could show fewer scopes than the connection received.
+  `component.oauth.decideAuthRequest` takes the same optional `scopes`, and
+  `authRequests` gains an optional `approvedScopes` field.
+
 ## 0.1.0
 
 - Security: `/oauth/authorize` shows request errors on its own page instead of

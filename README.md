@@ -43,7 +43,8 @@ export const mcp = new McpServer(components.mcp, {
   already uses (Convex Auth, Clerk, WorkOS, …), then approve the agent.
 - **Connections UI.** Users can list connected agents, disconnect them, and
   create API keys for CLI agents.
-- **Scopes.** You can let users connect a read-only agent.
+- **Scopes.** You can let users connect a read-only agent, and approve only
+  some of the scopes an agent asked for.
 - **Secrets are stored hashed.** Tokens are opaque and stored as SHA-256 only.
   Expired credentials and unused client registrations are cleaned up by a
   cron, and the unauthenticated endpoints are rate limited.
@@ -231,9 +232,16 @@ const requestId = new URLSearchParams(location.search).get("request")!;
 const request = useQuery(api.mcp.getAuthRequest, { requestId });
 const authorize = useAction(api.mcp.authorize);
 // request: { clientName, redirectUri, scopes: [{ name, description }], status }
+// `request.scopes` is what the agent asked for (every scope if it named none).
 
 const decide = async (approve: boolean) => {
-  const { redirectUrl } = await authorize({ requestId, approve });
+  const { redirectUrl } = await authorize({
+    requestId,
+    approve,
+    // Optional: approve only these (see "Scopes"). Omit to approve all of
+    // `request.scopes`.
+    // scopes: selected.map((s) => s.name),
+  });
   window.location.assign(redirectUrl); // back to the agent
 };
 ```
@@ -301,8 +309,31 @@ connections UI.
 
 Give a tool `scope: "x"` (it must be a key of `scopes`). A connection only
 sees and can call tools in its granted scopes. A call outside those scopes
-gets HTTP 403 `insufficient_scope`. When a client requests no scope, the
-connection gets all of them.
+gets HTTP 403 `insufficient_scope`. When a client requests no scope, it asks
+for all of them.
+
+**Approving fewer scopes.** `getAuthRequest` returns the scopes the client
+asked for. The consent page can let the user approve only some of them by
+passing `scopes` to `authorize`:
+
+```ts
+await authorize({ requestId, approve: true, scopes: ["todos:read"] });
+```
+
+- The connection gets exactly those scopes: the token response's `scope`,
+  `listConnections`, `tools/list` and tool calls all reflect them. A tool
+  outside them returns 403 `insufficient_scope`. Redirect and device
+  requests both work.
+- `scopes` must be a subset of what the request asked for. A scope outside
+  it, or an unknown one, is refused with a `ConvexError` and nothing is
+  approved: the request stays pending.
+- An empty list is refused too. A connection with no scopes would be
+  ambiguous, since a client that asks for no scope gets all of them. To
+  grant nothing, call `authorize` with `approve: false`.
+- Omit `scopes` to approve everything the client asked for. `scopes` is
+  ignored when `approve` is `false`.
+- Refreshing a token keeps the approved scopes. A `scope` sent on refresh
+  can't widen them.
 
 ## Authorization
 

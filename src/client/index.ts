@@ -1336,6 +1336,14 @@ export class McpServer<UserId extends string = string> {
            * agent. Required to approve; anything else is refused.
            */
           userCode: v.optional(v.string()),
+          /**
+           * Approve only these scopes. Must be a non-empty subset of the
+           * scopes the request asked for (what `getAuthRequest` returns);
+           * anything else is refused and nothing is approved. Omit to approve
+           * everything requested. An empty list is refused too: to grant
+           * nothing, deny the request. Ignored when `approve` is false.
+           */
+          scopes: v.optional(v.array(v.string())),
         },
         handler: async (ctx, args): Promise<{ redirectUrl: string | null }> => {
           const userId = await requireUser(ctx);
@@ -1346,6 +1354,7 @@ export class McpServer<UserId extends string = string> {
             approved: args.approve,
             codeHash: code ? await sha256Hex(code) : undefined,
             codeTtlMs: CODE_TTL_MS,
+            scopes: args.scopes,
             confirmedUserCode:
               args.userCode === undefined
                 ? undefined

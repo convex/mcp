@@ -4,7 +4,11 @@ import { v } from "convex/values";
 const authRequestCommon = {
   requestId: v.string(),
   clientId: v.string(),
+  // What the client asked for (all scopes when it asked for none).
   scopes: v.array(v.string()),
+  // What the user approved, when narrower than `scopes`. Set by
+  // decideAuthRequest; tokens are issued with `approvedScopes ?? scopes`.
+  approvedScopes: v.optional(v.array(v.string())),
   resource: v.string(),
   expiresAt: v.number(),
   status: v.union(v.literal("pending"), v.literal("approved"), v.literal("denied")),

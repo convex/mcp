@@ -205,3 +205,243 @@ describe("MCP server in an app", () => {
     });
   });
 });
+
+describe("selective scope approval", () => {
+  const callback = "https://agent.example/cb";
+  const verifier = "v".repeat(64);
+  const form = (params: Record<string, string>) => ({
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(params),
+  });
+
+  async function challenge() {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+    return Buffer.from(digest).toString("base64url");
+  }
+
+  /** Starts a code-flow request as a client; returns the consent request ID. */
+  async function startRedirect(t: T, scope?: string) {
+    const registered = await t.fetch("/mcp/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ redirect_uris: [callback] }),
+    });
+    const { client_id } = await registered.json();
+    const query = new URLSearchParams({
+      client_id,
+      redirect_uri: callback,
+      response_type: "code",
+      code_challenge: await challenge(),
+      code_challenge_method: "S256",
+      ...(scope ? { scope } : {}),
+    });
+    const res = await t.fetch(`/mcp/oauth/authorize?${query}`, { redirect: "manual" });
+    const requestId = new URL(res.headers.get("Location")!).searchParams.get("request")!;
+    return { client_id, requestId };
+  }
+
+  async function exchange(t: T, client_id: string, redirectUrl: string) {
+    const code = new URL(redirectUrl).searchParams.get("code")!;
+    const res = await t.fetch(
+      "/mcp/oauth/token",
+      form({
+        grant_type: "authorization_code",
+        client_id,
+        code,
+        redirect_uri: callback,
+        code_verifier: verifier,
+      }),
+    );
+    return { status: res.status, body: await res.json() };
+  }
+
+  const rpc = (t: T, token: string, method: string, params?: unknown) =>
+    t.fetch("/mcp", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+        "MCP-Protocol-Version": "2025-06-18",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    });
+
+  const toolNames = async (t: T, token: string) =>
+    ((await (await rpc(t, token, "tools/list")).json()).result.tools as { name: string }[])
+      .map((x) => x.name)
+      .sort();
+
+  async function signedIn(t: T) {
+    const userId = await t.run((ctx) => ctx.db.insert("users", {}));
+    return t.withIdentity({ subject: `${userId}|session` });
+  }
+
+  test("the token, verification and tool listing carry only the approved subset", async () => {
+    const t = initConvexTest();
+    const asUser = await signedIn(t);
+    const { client_id, requestId } = await startRedirect(t); // asks for everything
+    // The consent page still sees what was requested.
+    const request = await asUser.query(api.mcp.getAuthRequest, { requestId });
+    expect(request!.scopes.map((s) => s.name)).toEqual(["todos:read", "todos:write"]);
+
+    const { redirectUrl } = await asUser.action(api.mcp.authorize, {
+      requestId,
+      approve: true,
+      scopes: ["todos:read"],
+    });
+    const token = await exchange(t, client_id, redirectUrl!);
+    expect(token.status).toBe(200);
+    expect(token.body.scope).toBe("todos:read");
+
+    const [connection] = await asUser.query(api.mcp.listConnections, {});
+    expect(connection.scopes).toEqual(["todos:read"]);
+    expect(await toolNames(t, token.body.access_token)).toEqual(["list_lists", "list_todos"]);
+    const denied = await rpc(t, token.body.access_token, "tools/call", {
+      name: "add_todo",
+      arguments: { listId: "x", text: "x" },
+    });
+    expect(denied.status).toBe(403);
+    expect(denied.headers.get("WWW-Authenticate")).toContain("insufficient_scope");
+    const allowed = await rpc(t, token.body.access_token, "tools/call", {
+      name: "list_lists",
+      arguments: {},
+    });
+    expect(allowed.status).toBe(200);
+  });
+
+  test("a narrowed grant stays narrowed on refresh, even if the client asks for more", async () => {
+    const t = initConvexTest();
+    const asUser = await signedIn(t);
+    const { client_id, requestId } = await startRedirect(t, "todos:read todos:write");
+    const { redirectUrl } = await asUser.action(api.mcp.authorize, {
+      requestId,
+      approve: true,
+      scopes: ["todos:read"],
+    });
+    const first = await exchange(t, client_id, redirectUrl!);
+    const refreshed = await t.fetch(
+      "/mcp/oauth/token",
+      form({
+        grant_type: "refresh_token",
+        client_id,
+        refresh_token: first.body.refresh_token,
+        scope: "todos:read todos:write",
+      }),
+    );
+    const body = await refreshed.json();
+    expect(refreshed.status).toBe(200);
+    expect(body.scope).toBe("todos:read");
+    expect(await toolNames(t, body.access_token)).toEqual(["list_lists", "list_todos"]);
+    const [connection] = await asUser.query(api.mcp.listConnections, {});
+    expect(connection.scopes).toEqual(["todos:read"]);
+  });
+
+  test("omitting scopes approves everything requested, as before", async () => {
+    const t = initConvexTest();
+    const asUser = await signedIn(t);
+    const all = await startRedirect(t);
+    const a = await asUser.action(api.mcp.authorize, { requestId: all.requestId, approve: true });
+    expect((await exchange(t, all.client_id, a.redirectUrl!)).body.scope).toBe(
+      "todos:read todos:write",
+    );
+    const some = await startRedirect(t, "todos:write");
+    const b = await asUser.action(api.mcp.authorize, { requestId: some.requestId, approve: true });
+    expect((await exchange(t, some.client_id, b.redirectUrl!)).body.scope).toBe("todos:write");
+  });
+
+  test("scopes outside the request, unknown scopes and an empty list are refused, approving nothing", async () => {
+    const t = initConvexTest();
+    const asUser = await signedIn(t);
+    const { client_id, requestId } = await startRedirect(t, "todos:read");
+    for (const [scopes, message] of [
+      [["todos:read", "todos:write"], /didn't ask for: todos:write/],
+      [["nope"], /didn't ask for: nope/],
+      [[], /empty list of scopes/],
+    ] as const) {
+      await expect(
+        asUser.action(api.mcp.authorize, { requestId, approve: true, scopes: [...scopes] }),
+      ).rejects.toThrow(message);
+    }
+    // Still pending, and nothing was granted.
+    expect((await asUser.query(api.mcp.getAuthRequest, { requestId }))!.status).toBe("pending");
+    expect(await asUser.query(api.mcp.listConnections, {})).toEqual([]);
+    // A valid approval still works afterwards.
+    const { redirectUrl } = await asUser.action(api.mcp.authorize, {
+      requestId,
+      approve: true,
+      scopes: ["todos:read"],
+    });
+    expect((await exchange(t, client_id, redirectUrl!)).body.scope).toBe("todos:read");
+  });
+
+  test("denying ignores scopes", async () => {
+    const t = initConvexTest();
+    const asUser = await signedIn(t);
+    const { requestId } = await startRedirect(t);
+    const { redirectUrl } = await asUser.action(api.mcp.authorize, {
+      requestId,
+      approve: false,
+      scopes: [],
+    });
+    expect(new URL(redirectUrl!).searchParams.get("error")).toBe("access_denied");
+  });
+
+  describe("device flow", () => {
+    const poll = async (t: T, deviceCode: string) => {
+      const res = await t.fetch(
+        "/mcp/oauth/token",
+        form({
+          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+          client_id: "mcp-agent",
+          device_code: deviceCode,
+        }),
+      );
+      return { status: res.status, body: await res.json() };
+    };
+    async function startDevice(t: T, scope?: string) {
+      const res = await t.fetch(
+        "/mcp/oauth/device",
+        form({ client_id: "mcp-agent", ...(scope ? { scope } : {}) }),
+      );
+      expect(res.status).toBe(200);
+      const body = await res.json();
+      return {
+        requestId: new URL(body.verification_uri_complete).searchParams.get("request")!,
+        userCode: body.user_code as string,
+        deviceCode: body.device_code as string,
+      };
+    }
+
+    test("a narrowed approval narrows the token", async () => {
+      const t = initConvexTest();
+      const asUser = await signedIn(t);
+      const { requestId, userCode, deviceCode } = await startDevice(t);
+      await asUser.action(api.mcp.authorize, {
+        requestId,
+        approve: true,
+        userCode,
+        scopes: ["todos:read"],
+      });
+      const token = await poll(t, deviceCode);
+      expect(token.status).toBe(200);
+      expect(token.body.scope).toBe("todos:read");
+      expect(await toolNames(t, token.body.access_token)).toEqual(["list_lists", "list_todos"]);
+    });
+
+    test("a superset is refused and the request stays pending", async () => {
+      const t = initConvexTest();
+      const asUser = await signedIn(t);
+      const { requestId, userCode, deviceCode } = await startDevice(t, "todos:read");
+      await expect(
+        asUser.action(api.mcp.authorize, {
+          requestId,
+          approve: true,
+          userCode,
+          scopes: ["todos:read", "todos:write"],
+        }),
+      ).rejects.toThrow(/didn't ask for: todos:write/);
+      expect((await poll(t, deviceCode)).body.error).toBe("authorization_pending");
+    });
+  });
+});
