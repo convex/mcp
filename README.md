@@ -359,6 +359,21 @@ signed-in user's ID, and never for a denial. Without it, any requested scope
 can be approved. Your consent page should show only the scopes the user can
 approve, so it doesn't offer ones the server will refuse.
 
+Details to know:
+- It limits `createApiKey` the same way (explicit scopes must be within the
+  hook's result; omitted means all of the server's scopes it allows).
+  `createApiKeyForUser` from `internalApi()` is for operators and bypasses
+  it.
+- **It's checked when a connection is created, not later.** Refreshing and
+  verifying a token keep the scopes the connection was granted. If your
+  policy can change, also check it when a tool runs (the connection's
+  scopes are in `user.scopes`), or revoke the user's connections when it
+  does.
+- Keep the hook free of side effects: it runs before the device user-code
+  check, and once per attempt. If it throws, nothing is approved.
+- With no `scopes` configured on the server, there's nothing to approve, so
+  every approval is refused.
+
 ## Authorization
 
 The component authenticates the connection and gives your tool the verified

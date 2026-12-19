@@ -478,7 +478,7 @@ describe("approvableScopes (server-side scope policy)", () => {
     await redirect("r1");
     await expect(
       run({ requestId: "r1", approve: true, scopes: ["read", "write"] }),
-    ).rejects.toThrow(/isn't allowed to grant: write/);
+    ).rejects.toThrow(/can't be granted to this account/);
     expect(await status("r1")).toBe("pending");
     // A scope within the policy still works afterwards.
     const { redirectUrl } = await run({ requestId: "r1", approve: true, scopes: ["read"] });
@@ -490,7 +490,7 @@ describe("approvableScopes (server-side scope policy)", () => {
     await redirect("r1", ["read"]);
     await expect(
       run({ requestId: "r1", approve: true, scopes: ["admin"] }),
-    ).rejects.toThrow(/didn't ask for: admin/);
+    ).rejects.toThrow(/didn't ask for/);
     expect(await status("r1")).toBe("pending");
   });
 
@@ -544,7 +544,7 @@ describe("approvableScopes (server-side scope policy)", () => {
     });
     await expect(
       run({ requestId: "d1", approve: true, userCode: "ABCD-EFGH", scopes: ["write"] }),
-    ).rejects.toThrow(/isn't allowed to grant: write/);
+    ).rejects.toThrow(/can't be granted to this account/);
     expect(await run({ requestId: "d1", approve: true, userCode: "ABCD-EFGH" })).toEqual({
       redirectUrl: null,
     });
@@ -556,5 +556,69 @@ describe("approvableScopes (server-side scope policy)", () => {
         accessTtlMs: 60_000,
       }),
     ).toEqual({ ok: true, scopes: ["read"] });
+  });
+
+  test("a hook that throws refuses the approval and leaves the request pending", async () => {
+    const { run, redirect, status } = await setup(() => {
+      throw new Error("policy lookup failed");
+    });
+    await redirect("r1");
+    await expect(run({ requestId: "r1", approve: true })).rejects.toThrow(/policy lookup failed/);
+    expect(await status("r1")).toBe("pending");
+  });
+
+  test("an explicit empty list is refused even with a hook", async () => {
+    const { run, redirect, status } = await setup(() => ["read", "write"]);
+    await redirect("r1");
+    await expect(run({ requestId: "r1", approve: true, scopes: [] })).rejects.toThrow(
+      /empty list of scopes/,
+    );
+    expect(await status("r1")).toBe("pending");
+  });
+
+  describe("createApiKey", () => {
+    async function keys(hook?: (ctx: any, userId: string, requested: string[]) => any) {
+      const t = initConvexTest();
+      const api = server({}).api({ getUserId: async () => "user1", approvableScopes: hook }) as any;
+      const ctx = {
+        runQuery: (ref: any, a: any) => t.query(ref, a),
+        runMutation: (ref: any, a: any) => t.mutation(ref, a),
+      };
+      const create = (args: Record<string, unknown>) =>
+        api.createApiKey._handler(ctx, { name: "k", ...args });
+      const grants = () => t.query(components.mcp.grants.list, { userId: "user1" });
+      return { create, grants };
+    }
+
+    test("omitted scopes: all of the server's, limited by the hook", async () => {
+      const { create, grants } = await keys((_c, _u, requested) => {
+        expect(requested).toEqual(["read", "write"]);
+        return ["read"];
+      });
+      await create({});
+      expect((await grants())[0].scopes).toEqual(["read"]);
+    });
+
+    test("explicit scopes outside the hook's result are refused, creating nothing", async () => {
+      const { create, grants } = await keys(() => ["read"]);
+      await expect(create({ scopes: ["read", "write"] })).rejects.toThrow(
+        /can't be granted to this account/,
+      );
+      expect(await grants()).toEqual([]);
+      await create({ scopes: ["read"] });
+      expect((await grants())[0].scopes).toEqual(["read"]);
+    });
+
+    test("an empty intersection is refused", async () => {
+      const { create, grants } = await keys(() => []);
+      await expect(create({})).rejects.toThrow(/None of the requested scopes/);
+      expect(await grants()).toEqual([]);
+    });
+
+    test("without a hook, nothing changes", async () => {
+      const { create, grants } = await keys();
+      await create({});
+      expect((await grants())[0].scopes).toEqual(["read", "write"]);
+    });
   });
 });

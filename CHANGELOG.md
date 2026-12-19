@@ -18,7 +18,10 @@
   comes from the browser and can't). An explicit scope outside the hook's
   result is refused with nothing approved; with `scopes` omitted, the
   request's scopes are intersected with it, and an empty result is refused.
-  Without the hook, behavior is unchanged.
+  Without the hook, behavior is unchanged. The hook also limits
+  `createApiKey` (not the operator-only `createApiKeyForUser`), and is checked
+  when a connection is created, not on refresh or verify. `scopes` lists are
+  capped at 64, and refusal messages don't echo scope names.
 
 ## 0.1.0
 

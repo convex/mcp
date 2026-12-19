@@ -355,8 +355,8 @@ describe("selective scope approval", () => {
     const asUser = await signedIn(t);
     const { client_id, requestId } = await startRedirect(t, "todos:read");
     for (const [scopes, message] of [
-      [["todos:read", "todos:write"], /didn't ask for: todos:write/],
-      [["nope"], /didn't ask for: nope/],
+      [["todos:read", "todos:write"], /didn't ask for/],
+      [["nope"], /didn't ask for/],
       [[], /empty list of scopes/],
     ] as const) {
       await expect(
@@ -440,8 +440,73 @@ describe("selective scope approval", () => {
           userCode,
           scopes: ["todos:read", "todos:write"],
         }),
-      ).rejects.toThrow(/didn't ask for: todos:write/);
+      ).rejects.toThrow(/didn't ask for/);
       expect((await poll(t, deviceCode)).body.error).toBe("authorization_pending");
+    });
+  });
+
+  describe("with a server-side scope policy (approvableScopes)", () => {
+    beforeAll(() => {
+      process.env.MCP_WITHHELD_SCOPES = "todos:write";
+    });
+    afterAll(() => {
+      delete process.env.MCP_WITHHELD_SCOPES;
+    });
+
+    test("an approval that omits scopes can't get a withheld scope", async () => {
+      const t = initConvexTest();
+      const asUser = await signedIn(t);
+      const { client_id, requestId } = await startRedirect(t); // asks for everything
+      const { redirectUrl } = await asUser.action(api.mcp.authorize, { requestId, approve: true });
+      const token = await exchange(t, client_id, redirectUrl!);
+      expect(token.body.scope).toBe("todos:read");
+      expect(await toolNames(t, token.body.access_token)).toEqual(["list_lists", "list_todos"]);
+      const denied = await rpc(t, token.body.access_token, "tools/call", {
+        name: "add_todo",
+        arguments: { listId: "x", text: "x" },
+      });
+      expect(denied.status).toBe(403);
+      // Refreshing doesn't bring it back, even when asked for.
+      const refreshed = await t.fetch(
+        "/mcp/oauth/token",
+        form({
+          grant_type: "refresh_token",
+          client_id,
+          refresh_token: token.body.refresh_token,
+          scope: "todos:read todos:write",
+        }),
+      );
+      expect((await refreshed.json()).scope).toBe("todos:read");
+    });
+
+    test("asking for a withheld scope directly is refused, approving nothing", async () => {
+      const t = initConvexTest();
+      const asUser = await signedIn(t);
+      const { requestId } = await startRedirect(t);
+      await expect(
+        asUser.action(api.mcp.authorize, { requestId, approve: true, scopes: ["todos:write"] }),
+      ).rejects.toThrow(/can't be granted to this account/);
+      expect((await asUser.query(api.mcp.getAuthRequest, { requestId }))!.status).toBe("pending");
+      expect(await asUser.query(api.mcp.listConnections, {})).toEqual([]);
+    });
+
+    test("API keys are limited too", async () => {
+      const t = initConvexTest();
+      const asUser = await signedIn(t);
+      await expect(
+        asUser.action(api.mcp.createApiKey, { name: "k", scopes: ["todos:write"] }),
+      ).rejects.toThrow(/can't be granted to this account/);
+      const { apiKey } = await asUser.action(api.mcp.createApiKey, { name: "k" });
+      expect(await toolNames(t, apiKey)).toEqual(["list_lists", "list_todos"]);
+      const [connection] = await asUser.query(api.mcp.listConnections, {});
+      expect(connection.scopes).toEqual(["todos:read"]);
+    });
+
+    test("operators can still mint a key with every scope", async () => {
+      const t = initConvexTest();
+      const userId = await t.run((ctx) => ctx.db.insert("users", {}));
+      const { apiKey } = await t.action(internal.mcp.createApiKeyForUser, { userId });
+      expect(await toolNames(t, apiKey)).toContain("add_todo");
     });
   });
 });

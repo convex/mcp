@@ -102,7 +102,16 @@ export const {
   listConnections,
   revokeConnection,
   createApiKey,
-} = mcp.api({ getUserId: getAuthUserId });
+} = mcp.api({
+  getUserId: getAuthUserId,
+  // Server-side scope policy, enforced when a connection is created. Here a
+  // comma-separated env var withholds scopes from everyone; a real app would
+  // look the user up (e.g. a rollout flag) instead.
+  approvableScopes: (_ctx, _userId, requested) => {
+    const withheld = (process.env.MCP_WITHHELD_SCOPES ?? "").split(",");
+    return requested.filter((scope) => !withheld.includes(scope));
+  },
+});
 
 // Operator/testing helpers, callable only with deploy credentials:
 //   npx convex run mcp:createApiKeyForUser '{"userId":"<users id>"}'
