@@ -266,8 +266,6 @@ const AUTH_REQUEST_TTL_MS = 10 * 60_000;
 const CODE_TTL_MS = 60_000;
 /** Pre-registered public client for agents using the device flow. */
 export const DEVICE_CLIENT_ID = "mcp-agent";
-/** Upper bound on a `scopes` list a caller may send. */
-const MAX_SCOPES = 64;
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
 const DEVICE_TTL_MS = 10 * 60_000;
 const DEVICE_INTERVAL_MS = 5_000;
@@ -1539,7 +1537,6 @@ export class McpServer<UserId extends string = string> {
     explicit: string[] | undefined,
     verb: string,
   ): Promise<string[]> {
-    if (explicit && explicit.length > MAX_SCOPES) throw new ConvexError("Too many scopes");
     const allowed = new Set(await hook(ctx, userId, pool));
     if (explicit === undefined) {
       const scopes = pool.filter((s) => allowed.has(s));
@@ -1565,7 +1562,6 @@ export class McpServer<UserId extends string = string> {
   ) {
     const name = args.name.trim().slice(0, 100) || "API key";
     const scopes = args.scopes ?? this.scopeNames;
-    if (scopes.length > MAX_SCOPES) throw new ConvexError("Too many scopes");
     if (scopes.some((s) => !this.scopeNames.includes(s))) {
       throw new ConvexError("Unknown scope");
     }

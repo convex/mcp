@@ -225,7 +225,6 @@ export const decideAuthRequest = mutation({
     // pending.
     let approvedScopes: string[] | undefined;
     if (args.approved && args.scopes !== undefined) {
-      if (args.scopes.length > 64) throw new ConvexError("Too many scopes");
       if (args.scopes.length === 0) {
         throw new ConvexError(
           "Can't approve an empty list of scopes. Deny the request instead.",
