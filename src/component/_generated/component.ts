@@ -146,6 +146,7 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           codeTtlMs: number;
           confirmedUserCode?: string;
           requestId: string;
+          scopes?: Array<string>;
           userId: string;
         },
         | null

@@ -1265,6 +1265,37 @@ export class McpServer<UserId extends string = string> {
    */
   api<DataModel extends GenericDataModel = GenericDataModel>(opts: {
     getUserId: (ctx: FunctionCtx<DataModel>) => Promise<UserId | null>;
+    /**
+     * Server-side limit on the scopes `authorize` may grant this user: given
+     * the scopes the request asked for, return the ones the user may approve.
+     * Use it to enforce a per-user scope policy. The `scopes` argument of
+     * `authorize` comes from the browser, so it only reflects the user's
+     * choice, never your policy. Without this option any requested scope can
+     * be approved.
+     *
+     * When set, `authorize` grants the given `scopes` (which must be within
+     * the request and the returned list), or, when `scopes` is omitted, the
+     * request's scopes that the returned list allows. If that is empty, the
+     * approval is refused. Denying is never limited. It runs once per
+     * approval, with the signed-in user's ID, so keep it free of side effects:
+     * it runs before the device user-code check. If it throws, nothing is
+     * approved. With no `scopes` configured on the server it returns
+     * nothing to approve, so every approval is refused.
+     *
+     * It also limits `createApiKey` the same way (against all of the
+     * server's scopes). `createApiKeyForUser` from `internalApi()` is for
+     * operators and bypasses it.
+     *
+     * It applies when a connection is created, not afterwards: refreshing a
+     * token and verifying one keep the granted scopes. If your policy can
+     * change, also check it when a tool runs, or revoke the user's
+     * connections (`revokeConnection`) when it does.
+     */
+    approvableScopes?: (
+      ctx: GenericActionCtx<DataModel>,
+      userId: UserId,
+      requested: string[],
+    ) => Promise<string[]> | string[];
   }) {
     const component = this.component;
     const requireUser = async (ctx: FunctionCtx<DataModel>) => {
@@ -1336,9 +1367,34 @@ export class McpServer<UserId extends string = string> {
            * agent. Required to approve; anything else is refused.
            */
           userCode: v.optional(v.string()),
+          /**
+           * Approve only these scopes. Must be a non-empty subset of the
+           * scopes the request asked for (what `getAuthRequest` returns);
+           * anything else is refused and nothing is approved. Omit to approve
+           * everything requested. An empty list is refused too: to grant
+           * nothing, deny the request. Ignored when `approve` is false.
+           */
+          scopes: v.optional(v.array(v.string())),
         },
         handler: async (ctx, args): Promise<{ redirectUrl: string | null }> => {
           const userId = await requireUser(ctx);
+          let scopes = args.scopes;
+          if (args.approve && opts.approvableScopes) {
+            const request = await ctx.runQuery(component.oauth.getAuthRequest, {
+              requestId: args.requestId,
+            });
+            if (!request || request.status !== "pending") {
+              throw new ConvexError("This request has expired. Start again from your agent.");
+            }
+            scopes = await this.limitScopes(
+              ctx,
+              userId,
+              opts.approvableScopes,
+              request.scopes,
+              args.scopes,
+              "approve",
+            );
+          }
           const code = args.approve ? randomToken(TOKEN_PREFIX.code) : undefined;
           const decided = await ctx.runMutation(component.oauth.decideAuthRequest, {
             requestId: args.requestId,
@@ -1346,6 +1402,7 @@ export class McpServer<UserId extends string = string> {
             approved: args.approve,
             codeHash: code ? await sha256Hex(code) : undefined,
             codeTtlMs: CODE_TTL_MS,
+            scopes,
             confirmedUserCode:
               args.userCode === undefined
                 ? undefined
@@ -1403,12 +1460,33 @@ export class McpServer<UserId extends string = string> {
       }),
       /**
        * Creates a personal API key. The key is returned once; only its hash
-       * is stored. Use it as `Authorization: Bearer <key>`.
+       * is stored. Use it as `Authorization: Bearer <key>`. With
+       * `approvableScopes`, the key's scopes are limited the same way as in
+       * `authorize`.
        */
       createApiKey: actionGeneric({
         args: { name: v.string(), scopes: v.optional(v.array(v.string())) },
-        handler: async (ctx, args): Promise<{ id: string; apiKey: string; url: string }> =>
-          this.mintApiKey(ctx, await requireUser(ctx), args),
+        handler: async (ctx, args): Promise<{ id: string; apiKey: string; url: string }> => {
+          const userId = await requireUser(ctx);
+          let scopes = args.scopes;
+          if (opts.approvableScopes) {
+            if (scopes?.some((s) => !this.scopeNames.includes(s))) {
+              throw new ConvexError("Unknown scope");
+            }
+            // An explicit empty list is a scopeless key, allowed as before.
+            if (scopes === undefined || scopes.length > 0) {
+              scopes = await this.limitScopes(
+                ctx,
+                userId,
+                opts.approvableScopes,
+                this.scopeNames,
+                scopes,
+                "create a key with",
+              );
+            }
+          }
+          return this.mintApiKey(ctx, userId, { name: args.name, scopes });
+        },
       }),
     };
   }
@@ -1417,6 +1495,8 @@ export class McpServer<UserId extends string = string> {
    * Internal functions for operators and testing. They take a `userId`
    * directly, so they are `internalAction`s: only callable from your own
    * backend code or with deploy credentials (`npx convex run`, dashboard).
+   * They are not limited by `approvableScopes` in `api()`: operators may mint
+   * keys with any of the server's scopes.
    *
    * ```ts
    * export const { createApiKeyForUser } = mcp.internalApi();
@@ -1440,6 +1520,39 @@ export class McpServer<UserId extends string = string> {
           }),
       }),
     };
+  }
+
+  /**
+   * Applies an app's `approvableScopes` policy. `pool` is what may be
+   * granted at all (the request's scopes, or all of the server's);
+   * `explicit` is what the caller asked for, if anything. Returns the scopes
+   * to grant, or throws with nothing granted. Messages don't echo
+   * caller-supplied scope names.
+   */
+  private async limitScopes(
+    ctx: GenericActionCtx<any>,
+    userId: string,
+    hook: (ctx: GenericActionCtx<any>, userId: any, requested: string[]) => Promise<string[]> | string[],
+    pool: string[],
+    explicit: string[] | undefined,
+    verb: string,
+  ): Promise<string[]> {
+    const allowed = new Set(await hook(ctx, userId, pool));
+    if (explicit === undefined) {
+      const scopes = pool.filter((s) => allowed.has(s));
+      if (scopes.length === 0) {
+        throw new ConvexError(
+          "None of the requested scopes can be approved for this account. Deny the request instead.",
+        );
+      }
+      return scopes;
+    }
+    // Scopes outside the pool and an empty list are refused by the
+    // component (or, for keys, by the unknown-scope check).
+    if (explicit.some((s) => pool.includes(s) && !allowed.has(s))) {
+      throw new ConvexError(`Some of those scopes can't be granted to this account, so we can't ${verb} them.`);
+    }
+    return explicit;
   }
 
   private async mintApiKey(

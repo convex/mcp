@@ -1,7 +1,7 @@
 // OAuth 2.1 authorization-code and device (RFC 8628) flow state. Plaintext
 // secrets never reach these functions: the caller generates them and passes
 // SHA-256 hashes.
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import type { MutationCtx } from "./_generated/server.js";
 import { mutation, query } from "./_generated/server.js";
 import { rateLimiter } from "./limits.js";
@@ -196,6 +196,9 @@ export const decideAuthRequest = mutation({
     // Device approvals must echo the user code the user confirmed matches
     // their agent, so a consent page that skips that step can't approve.
     confirmedUserCode: v.optional(v.string()),
+    // Approve only these scopes: a non-empty subset of the request's scopes.
+    // Omitted: everything the request asked for. Ignored when denying.
+    scopes: v.optional(v.array(v.string())),
   },
   returns: v.union(
     v.null(),
@@ -218,6 +221,21 @@ export const decideAuthRequest = mutation({
     ) {
       return null;
     }
+    // Validate before any write, so a refused approval leaves the request
+    // pending.
+    let approvedScopes: string[] | undefined;
+    if (args.approved && args.scopes !== undefined) {
+      if (args.scopes.length === 0) {
+        throw new ConvexError(
+          "Can't approve an empty list of scopes. Deny the request instead.",
+        );
+      }
+      const outside = args.scopes.filter((s) => !request.scopes.includes(s));
+      if (outside.length) {
+        throw new ConvexError("Can't approve scopes the request didn't ask for.");
+      }
+      approvedScopes = [...new Set(args.scopes)];
+    }
     if (request.kind === "device") {
       if (args.approved && args.confirmedUserCode !== request.userCode) {
         return { kind: "device" as const, confirmed: false };
@@ -225,6 +243,7 @@ export const decideAuthRequest = mutation({
       await ctx.db.patch("authRequests", request._id, {
         status: args.approved ? "approved" : "denied",
         userId: args.userId,
+        ...(approvedScopes ? { approvedScopes } : {}),
       });
       return { kind: "device" as const, confirmed: true };
     }
@@ -235,6 +254,7 @@ export const decideAuthRequest = mutation({
         userId: args.userId,
         codeHash: args.codeHash,
         expiresAt: Date.now() + args.codeTtlMs,
+        ...(approvedScopes ? { approvedScopes } : {}),
       });
     } else {
       await ctx.db.patch("authRequests", request._id, {
@@ -296,6 +316,7 @@ export const pollDevice = mutation({
       };
     }
     await ctx.db.delete("authRequests", request._id);
+    const granted = request.approvedScopes ?? request.scopes;
     const client = await ctx.db
       .query("clients")
       .withIndex("clientId", (q) => q.eq("clientId", request.clientId))
@@ -306,11 +327,11 @@ export const pollDevice = mutation({
       userId: request.userId,
       clientId: request.clientId,
       name: client?.clientName ?? request.clientName ?? "Agent",
-      scopes: request.scopes,
+      scopes: granted,
       resource: request.resource,
       tokens: { accessHash: args.accessHash, accessTtlMs: args.accessTtlMs },
     });
-    return { ok: true as const, scopes: request.scopes };
+    return { ok: true as const, scopes: granted };
   },
 });
 
@@ -376,6 +397,7 @@ export const exchangeCode = mutation({
       return { ok: false as const, error: "invalid_grant" };
     }
     const userId = request.userId;
+    const granted = request.approvedScopes ?? request.scopes;
     const client = await ctx.db
       .query("clients")
       .withIndex("clientId", (q) => q.eq("clientId", request.clientId))
@@ -391,11 +413,11 @@ export const exchangeCode = mutation({
       userId,
       clientId: request.clientId,
       name: client.clientName ?? "MCP client",
-      scopes: request.scopes,
+      scopes: granted,
       resource: request.resource,
       tokens: args,
     });
-    return { ok: true as const, scopes: request.scopes };
+    return { ok: true as const, scopes: granted };
   },
 });
 

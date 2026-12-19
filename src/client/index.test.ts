@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import { ConvexError, v } from "convex/values";
 import { McpServer, callToolResult, tool } from "./index.js";
-import { components } from "./setup.test.js";
+import { components, initConvexTest } from "./setup.test.js";
 
 function server(tools: ConstructorParameters<typeof McpServer>[1]["tools"]) {
   return new McpServer(components.mcp, {
@@ -405,5 +405,247 @@ describe("GET /mcp guide", () => {
       tools: { secret_tool: tool({ description: "Internal thing", handler: async () => null }) },
     });
     expect(open.guide()).toContain("secret_tool");
+  });
+});
+
+describe("approvableScopes (server-side scope policy)", () => {
+  const ttls = { accessTtlMs: 60_000, refreshTtlMs: 600_000 };
+
+  // Runs `authorize` for real against the component: the ctx forwards
+  // component calls to a convex-test instance.
+  async function setup(approvableScopes?: (ctx: any, userId: string, requested: string[]) => any) {
+    const t = initConvexTest();
+    const s = server({});
+    const authorize = (s.api({ getUserId: async () => "user1", approvableScopes }) as any).authorize;
+    const ctx = {
+      runQuery: (ref: any, a: any) => t.query(ref, a),
+      runMutation: (ref: any, a: any) => t.mutation(ref, a),
+    };
+    const run = (args: Record<string, unknown>) => authorize._handler(ctx, args);
+    await t.mutation(components.mcp.clients.register, {
+      clientId: "c1",
+      redirectUris: ["https://agent.example/cb"],
+    });
+    const redirect = (requestId: string, scopes = ["read", "write"]) =>
+      t.mutation(components.mcp.oauth.createAuthRequest, {
+        requestId,
+        clientId: "c1",
+        redirectUri: "https://agent.example/cb",
+        codeChallenge: "ch",
+        scopes,
+        resource: "https://site.example/mcp",
+        ttlMs: 600_000,
+      });
+    const exchange = async (redirectUrl: string, n: number) => {
+      const code = new URL(redirectUrl).searchParams.get("code")!;
+      const sha256Hex = async (x: string) =>
+        Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(x))).toString("hex");
+      return t.mutation(components.mcp.oauth.exchangeCode, {
+        codeHash: await sha256Hex(code),
+        clientId: "c1",
+        redirectUri: "https://agent.example/cb",
+        verifierChallenge: "ch",
+        accessHash: `at${n}`,
+        refreshHash: `rt${n}`,
+        ...ttls,
+      });
+    };
+    const status = async (requestId: string) =>
+      (await t.query(components.mcp.oauth.getAuthRequest, { requestId }))!.status;
+    return { t, run, redirect, exchange, status };
+  }
+
+  test("limits an approval that omits scopes, and the narrowing survives refresh", async () => {
+    const { t, run, redirect, exchange } = await setup(() => ["read"]);
+    await redirect("r1");
+    const { redirectUrl } = await run({ requestId: "r1", approve: true });
+    expect(await exchange(redirectUrl, 1)).toEqual({ ok: true, scopes: ["read"] });
+    const refreshed = await t.mutation(components.mcp.oauth.refresh, {
+      refreshHash: "rt1",
+      clientId: "c1",
+      accessHash: "at2",
+      newRefreshHash: "rt2",
+      ...ttls,
+    });
+    expect(refreshed).toEqual({ ok: true, scopes: ["read"] });
+    expect(await t.query(components.mcp.tokens.verify, { hash: "at2", now: Date.now() })).toMatchObject({
+      scopes: ["read"],
+    });
+  });
+
+  test("an explicit scope outside the policy is refused, approving nothing", async () => {
+    const { run, redirect, status, exchange } = await setup(() => ["read"]);
+    await redirect("r1");
+    await expect(
+      run({ requestId: "r1", approve: true, scopes: ["read", "write"] }),
+    ).rejects.toThrow(/can't be granted to this account/);
+    expect(await status("r1")).toBe("pending");
+    // A scope within the policy still works afterwards.
+    const { redirectUrl } = await run({ requestId: "r1", approve: true, scopes: ["read"] });
+    expect(await exchange(redirectUrl, 1)).toEqual({ ok: true, scopes: ["read"] });
+  });
+
+  test("an explicit scope the request didn't ask for is still refused", async () => {
+    const { run, redirect, status } = await setup(() => ["read", "write", "admin"]);
+    await redirect("r1", ["read"]);
+    await expect(
+      run({ requestId: "r1", approve: true, scopes: ["admin"] }),
+    ).rejects.toThrow(/didn't ask for/);
+    expect(await status("r1")).toBe("pending");
+  });
+
+  test("an empty intersection is refused, approving nothing", async () => {
+    const { run, redirect, status } = await setup(() => ["admin"]);
+    await redirect("r1");
+    await expect(run({ requestId: "r1", approve: true })).rejects.toThrow(
+      /None of the requested scopes can be approved/,
+    );
+    expect(await status("r1")).toBe("pending");
+  });
+
+  test("the hook gets the authenticated user and the requested scopes, once per approval", async () => {
+    const hook = vi.fn(async () => ["read", "write"]);
+    const { run, redirect } = await setup(hook);
+    await redirect("r1", ["read"]);
+    await run({ requestId: "r1", approve: true });
+    expect(hook).toHaveBeenCalledTimes(1);
+    expect(hook).toHaveBeenCalledWith(expect.anything(), "user1", ["read"]);
+  });
+
+  test("denying is never limited by the hook", async () => {
+    const hook = vi.fn(() => []);
+    const { run, redirect, status } = await setup(hook);
+    await redirect("r1");
+    const { redirectUrl } = await run({ requestId: "r1", approve: false });
+    expect(new URL(redirectUrl).searchParams.get("error")).toBe("access_denied");
+    expect(hook).not.toHaveBeenCalled();
+    expect(await status("r1")).toBe("denied");
+  });
+
+  test("without a hook, everything requested can be approved, as before", async () => {
+    const { run, redirect, exchange } = await setup();
+    await redirect("r1");
+    const { redirectUrl } = await run({ requestId: "r1", approve: true });
+    expect(await exchange(redirectUrl, 1)).toEqual({ ok: true, scopes: ["read", "write"] });
+  });
+
+  test("works for device requests", async () => {
+    const { t, run } = await setup(() => ["read"]);
+    await t.mutation(components.mcp.oauth.createDeviceRequest, {
+      requestId: "d1",
+      clientId: "mcp-agent",
+      clientName: "Agent",
+      deviceCodeHash: "dc1",
+      userCode: "ABCD-EFGH",
+      scopes: ["read", "write"],
+      resource: "https://site.example/mcp",
+      ttlMs: 600_000,
+      intervalMs: 5000,
+    });
+    await expect(
+      run({ requestId: "d1", approve: true, userCode: "ABCD-EFGH", scopes: ["write"] }),
+    ).rejects.toThrow(/can't be granted to this account/);
+    expect(await run({ requestId: "d1", approve: true, userCode: "ABCD-EFGH" })).toEqual({
+      redirectUrl: null,
+    });
+    expect(
+      await t.mutation(components.mcp.oauth.pollDevice, {
+        deviceCodeHash: "dc1",
+        clientId: "mcp-agent",
+        accessHash: "dat",
+        accessTtlMs: 60_000,
+      }),
+    ).toEqual({ ok: true, scopes: ["read"] });
+  });
+
+  test("a hook that throws refuses the approval and leaves the request pending", async () => {
+    const { run, redirect, status } = await setup(() => {
+      throw new Error("policy lookup failed");
+    });
+    await redirect("r1");
+    await expect(run({ requestId: "r1", approve: true })).rejects.toThrow(/policy lookup failed/);
+    expect(await status("r1")).toBe("pending");
+  });
+
+  test("an explicit empty list is refused even with a hook", async () => {
+    const { run, redirect, status } = await setup(() => ["read", "write"]);
+    await redirect("r1");
+    await expect(run({ requestId: "r1", approve: true, scopes: [] })).rejects.toThrow(
+      /empty list of scopes/,
+    );
+    expect(await status("r1")).toBe("pending");
+  });
+
+  describe("createApiKey", () => {
+    async function keys(hook?: (ctx: any, userId: string, requested: string[]) => any) {
+      const t = initConvexTest();
+      const api = server({}).api({ getUserId: async () => "user1", approvableScopes: hook }) as any;
+      const ctx = {
+        runQuery: (ref: any, a: any) => t.query(ref, a),
+        runMutation: (ref: any, a: any) => t.mutation(ref, a),
+      };
+      const create = (args: Record<string, unknown>) =>
+        api.createApiKey._handler(ctx, { name: "k", ...args });
+      const grants = () => t.query(components.mcp.grants.list, { userId: "user1" });
+      return { create, grants };
+    }
+
+    test("omitted scopes: all of the server's, limited by the hook", async () => {
+      const { create, grants } = await keys((_c, _u, requested) => {
+        expect(requested).toEqual(["read", "write"]);
+        return ["read"];
+      });
+      await create({});
+      expect((await grants())[0].scopes).toEqual(["read"]);
+    });
+
+    test("explicit scopes outside the hook's result are refused, creating nothing", async () => {
+      const { create, grants } = await keys(() => ["read"]);
+      await expect(create({ scopes: ["read", "write"] })).rejects.toThrow(
+        /can't be granted to this account/,
+      );
+      expect(await grants()).toEqual([]);
+      await create({ scopes: ["read"] });
+      expect((await grants())[0].scopes).toEqual(["read"]);
+    });
+
+    test("an empty intersection is refused", async () => {
+      const { create, grants } = await keys(() => []);
+      await expect(create({})).rejects.toThrow(/None of the requested scopes/);
+      expect(await grants()).toEqual([]);
+    });
+
+    test("an explicit empty list still creates a scopeless key under a hook", async () => {
+      const { create, grants } = await keys(() => ["read"]);
+      await create({ scopes: [] });
+      expect((await grants())[0].scopes).toEqual([]);
+    });
+
+    test("with no server scopes, omitted scopes are refused but an explicit [] works", async () => {
+      const t = initConvexTest();
+      const noScopes = new McpServer(components.mcp, {
+        name: "test",
+        version: "1",
+        consentUrl: "https://app.example/connect",
+        siteUrl: "https://site.example",
+        tools: {},
+      });
+      const api = noScopes.api({ getUserId: async () => "user1", approvableScopes: () => [] }) as any;
+      const ctx = {
+        runQuery: (ref: any, a: any) => t.query(ref, a),
+        runMutation: (ref: any, a: any) => t.mutation(ref, a),
+      };
+      await expect(api.createApiKey._handler(ctx, { name: "k" })).rejects.toThrow(
+        /None of the requested scopes/,
+      );
+      await api.createApiKey._handler(ctx, { name: "k", scopes: [] });
+      expect((await t.query(components.mcp.grants.list, { userId: "user1" }))[0].scopes).toEqual([]);
+    });
+
+    test("without a hook, nothing changes", async () => {
+      const { create, grants } = await keys();
+      await create({});
+      expect((await grants())[0].scopes).toEqual(["read", "write"]);
+    });
   });
 });
