@@ -1265,6 +1265,25 @@ export class McpServer<UserId extends string = string> {
    */
   api<DataModel extends GenericDataModel = GenericDataModel>(opts: {
     getUserId: (ctx: FunctionCtx<DataModel>) => Promise<UserId | null>;
+    /**
+     * Server-side limit on the scopes `authorize` may grant this user: given
+     * the scopes the request asked for, return the ones the user may approve.
+     * Use it to enforce a per-user scope policy. The `scopes` argument of
+     * `authorize` comes from the browser, so it only reflects the user's
+     * choice, never your policy. Without this option any requested scope can
+     * be approved.
+     *
+     * When set, `authorize` grants the given `scopes` (which must be within
+     * the request and the returned list), or, when `scopes` is omitted, the
+     * request's scopes that the returned list allows. If that is empty, the
+     * approval is refused. Denying is never limited. It runs once per
+     * approval, with the signed-in user's ID.
+     */
+    approvableScopes?: (
+      ctx: GenericActionCtx<DataModel>,
+      userId: UserId,
+      requested: string[],
+    ) => Promise<string[]> | string[];
   }) {
     const component = this.component;
     const requireUser = async (ctx: FunctionCtx<DataModel>) => {
@@ -1347,6 +1366,33 @@ export class McpServer<UserId extends string = string> {
         },
         handler: async (ctx, args): Promise<{ redirectUrl: string | null }> => {
           const userId = await requireUser(ctx);
+          let scopes = args.scopes;
+          if (args.approve && opts.approvableScopes) {
+            const request = await ctx.runQuery(component.oauth.getAuthRequest, {
+              requestId: args.requestId,
+            });
+            if (!request || request.status !== "pending") {
+              throw new ConvexError("This request has expired. Start again from your agent.");
+            }
+            const allowed = new Set(await opts.approvableScopes(ctx, userId, request.scopes));
+            if (scopes === undefined) {
+              scopes = request.scopes.filter((s) => allowed.has(s));
+              if (scopes.length === 0) {
+                throw new ConvexError(
+                  "None of the requested scopes can be approved for this account. Deny the request instead.",
+                );
+              }
+            } else {
+              // Requested-subset and empty-list rules are enforced by the
+              // component; this adds the app's policy.
+              const barred = scopes.filter((s) => request.scopes.includes(s) && !allowed.has(s));
+              if (barred.length) {
+                throw new ConvexError(
+                  `Can't approve scopes this account isn't allowed to grant: ${barred.join(", ")}`,
+                );
+              }
+            }
+          }
           const code = args.approve ? randomToken(TOKEN_PREFIX.code) : undefined;
           const decided = await ctx.runMutation(component.oauth.decideAuthRequest, {
             requestId: args.requestId,
@@ -1354,7 +1400,7 @@ export class McpServer<UserId extends string = string> {
             approved: args.approve,
             codeHash: code ? await sha256Hex(code) : undefined,
             codeTtlMs: CODE_TTL_MS,
-            scopes: args.scopes,
+            scopes,
             confirmedUserCode:
               args.userCode === undefined
                 ? undefined

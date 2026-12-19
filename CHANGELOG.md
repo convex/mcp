@@ -12,6 +12,13 @@
   page could show fewer scopes than the connection received.
   `component.oauth.decideAuthRequest` takes the same optional `scopes`, and
   `authRequests` gains an optional `approvedScopes` field.
+- `mcp.api({ approvableScopes })`: an optional server-side hook
+  `(ctx, userId, requested) => string[]` that limits what `authorize` may
+  grant a user, to enforce a per-user scope policy (the `scopes` argument
+  comes from the browser and can't). An explicit scope outside the hook's
+  result is refused with nothing approved; with `scopes` omitted, the
+  request's scopes are intersected with it, and an empty result is refused.
+  Without the hook, behavior is unchanged.
 
 ## 0.1.0
 

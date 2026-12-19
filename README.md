@@ -335,6 +335,30 @@ await authorize({ requestId, approve: true, scopes: ["todos:read"] });
 - Refreshing a token keeps the approved scopes. A `scope` sent on refresh
   can't widen them.
 
+**Enforcing a per-user scope policy.** `authorize` is a public action, and
+`scopes` comes from the browser: it reflects the user's choice, never your
+policy. Someone can call `authorize` directly with any scope the client
+asked for, or omit `scopes` to approve all of them. To limit what each user
+may grant, pass `approvableScopes` to `mcp.api()`:
+
+```ts
+mcp.api({
+  getUserId,
+  // Return the requested scopes this user may approve.
+  approvableScopes: async (ctx, userId, requested) =>
+    (await isPilotUser(ctx, userId)) ? requested : requested.filter((s) => s.endsWith(":read")),
+});
+```
+
+When it's set, `authorize` approves the given `scopes` only if they're within
+both the request and the returned list. With `scopes` omitted it approves the
+request's scopes that the list allows. Anything outside is refused with a
+`ConvexError` and nothing is approved. If nothing would be left, the approval
+is refused too (deny instead). It's called once per approval, with the
+signed-in user's ID, and never for a denial. Without it, any requested scope
+can be approved. Your consent page should show only the scopes the user can
+approve, so it doesn't offer ones the server will refuse.
+
 ## Authorization
 
 The component authenticates the connection and gives your tool the verified
