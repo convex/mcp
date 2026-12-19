@@ -615,6 +615,33 @@ describe("approvableScopes (server-side scope policy)", () => {
       expect(await grants()).toEqual([]);
     });
 
+    test("an explicit empty list still creates a scopeless key under a hook", async () => {
+      const { create, grants } = await keys(() => ["read"]);
+      await create({ scopes: [] });
+      expect((await grants())[0].scopes).toEqual([]);
+    });
+
+    test("with no server scopes, omitted scopes are refused but an explicit [] works", async () => {
+      const t = initConvexTest();
+      const noScopes = new McpServer(components.mcp, {
+        name: "test",
+        version: "1",
+        consentUrl: "https://app.example/connect",
+        siteUrl: "https://site.example",
+        tools: {},
+      });
+      const api = noScopes.api({ getUserId: async () => "user1", approvableScopes: () => [] }) as any;
+      const ctx = {
+        runQuery: (ref: any, a: any) => t.query(ref, a),
+        runMutation: (ref: any, a: any) => t.mutation(ref, a),
+      };
+      await expect(api.createApiKey._handler(ctx, { name: "k" })).rejects.toThrow(
+        /None of the requested scopes/,
+      );
+      await api.createApiKey._handler(ctx, { name: "k", scopes: [] });
+      expect((await t.query(components.mcp.grants.list, { userId: "user1" }))[0].scopes).toEqual([]);
+    });
+
     test("without a hook, nothing changes", async () => {
       const { create, grants } = await keys();
       await create({});

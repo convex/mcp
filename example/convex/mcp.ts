@@ -104,12 +104,16 @@ export const {
   createApiKey,
 } = mcp.api({
   getUserId: getAuthUserId,
-  // Server-side scope policy, enforced when a connection is created. Here a
-  // comma-separated env var withholds scopes from everyone; a real app would
-  // look the user up (e.g. a rollout flag) instead.
-  approvableScopes: (_ctx, _userId, requested) => {
-    const withheld = (process.env.MCP_WITHHELD_SCOPES ?? "").split(",");
-    return requested.filter((scope) => !withheld.includes(scope));
+  // Server-side scope policy, enforced when a connection is created. Here
+  // the env var MCP_WITHHELD_SCOPES (comma-separated) withholds scopes from
+  // everyone, and with it unset there's no policy at all. A real app would
+  // look the user up (e.g. a rollout flag) and pass a plain function.
+  get approvableScopes() {
+    const withheld = process.env.MCP_WITHHELD_SCOPES;
+    if (!withheld) return undefined;
+    const list = withheld.split(",");
+    return (_ctx: unknown, _userId: unknown, requested: string[]) =>
+      requested.filter((scope) => !list.includes(scope));
   },
 });
 

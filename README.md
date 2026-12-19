@@ -373,6 +373,8 @@ Details to know:
   check, and once per attempt. If it throws, nothing is approved.
 - With no `scopes` configured on the server, there's nothing to approve, so
   every approval is refused.
+  `createApiKey` without `scopes` is refused too, while an explicit
+  `scopes: []` still creates a scopeless key.
 
 ## Authorization
 
