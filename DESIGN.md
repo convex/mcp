@@ -59,11 +59,11 @@ export const { getAuthRequest, authorize, listConnections, revokeConnection,
   createApiKey } = mcp.api({ getUserId: getAuthUserId /* or tokenIdentifier */ });
 ```
 
-- `args` are Convex validators. The client converts them to JSON Schema for
-  `tools/list` (`inputSchema`) and validates incoming arguments against the
-  same validator JSON before calling the handler. Validation failures become
-  `isError: true` tool results (so the model can self-correct), not JSON-RPC
-  protocol errors.
+- `args` are Convex validators. The client uses them to validate incoming
+  arguments and to generate the default `inputSchema` for `tools/list`.
+  Optional `inputSchema` replaces the advertised schema only. Validation
+  failures become `isError: true` tool results (so the model can self-correct),
+  not JSON-RPC protocol errors.
 - Optional `returns` validator → `outputSchema` + `structuredContent`, and
   enforced: a non-conforming result (incl. extra fields) becomes a generic
   tool error, so undeclared fields never leak.

@@ -1,4 +1,4 @@
-import { describe, expect, test, vi } from "vitest";
+import { describe, expect, expectTypeOf, test, vi } from "vitest";
 import { ConvexError, v } from "convex/values";
 import { McpServer, callToolResult, tool } from "./index.js";
 import { components } from "./setup.test.js";
@@ -103,7 +103,12 @@ describe("McpServer", () => {
   test("scopes filter tools/list and gate tools/call with 403", async () => {
     const s = server({
       r: tool({ description: "r", scope: "read", handler: async () => "ok" }),
-      w: tool({ description: "w", scope: "write", handler: async () => "ok" }),
+      w: tool({
+        description: "w",
+        scope: "write",
+        inputSchema: { type: "object", description: "Writes a record" },
+        handler: async () => "ok",
+      }),
     });
     const list = await call(s, ctx(["read"]), rpc("tools/list"));
     expect(list.body.result.tools.map((t: any) => t.name)).toEqual(["r"]);
@@ -153,6 +158,100 @@ describe("McpServer", () => {
     expect(() =>
       server({ x: tool({ description: "x", scope: "admin", handler: async () => null }) }),
     ).toThrow(/scope "admin"/);
+  });
+});
+
+describe("tool inputSchema", () => {
+  const args = { page: v.object({ limit: v.number() }) };
+  const inputSchema = {
+    $schema: "https://json-schema.org/draft/2020-12/schema",
+    type: "object",
+    properties: {
+      page: {
+        type: "object",
+        properties: {
+          limit: { type: "integer", maximum: 25, description: "Page size" },
+        },
+        required: ["limit"],
+        additionalProperties: false,
+      },
+    },
+    required: ["page"],
+    additionalProperties: false,
+  };
+
+  test("advertises the override without changing the default schema for other tools", async () => {
+    const handler = async () => null;
+    const s = server({
+      custom: tool({ description: "Custom", args, inputSchema, handler }),
+      default: tool({ description: "Default", args, handler }),
+    });
+
+    const list = await call(s, ctx(), rpc("tools/list"));
+    const [custom, fallback] = list.body.result.tools;
+    expect(custom.inputSchema).toEqual(inputSchema);
+    expect(fallback.inputSchema).toEqual({
+      type: "object",
+      properties: {
+        page: {
+          type: "object",
+          properties: { limit: { type: "number" } },
+          required: ["limit"],
+          additionalProperties: false,
+        },
+      },
+      required: ["page"],
+      additionalProperties: false,
+    });
+  });
+
+  test("still infers and validates call arguments from Convex validators", async () => {
+    const s = server({
+      custom: tool({
+        description: "Custom",
+        args,
+        inputSchema,
+        handler: async (_ctx, args) => {
+          expectTypeOf(args).toEqualTypeOf<{ page: { limit: number } }>();
+          return `Limit: ${args.page.limit}`;
+        },
+      }),
+    });
+
+    // The advertised maximum does not add a runtime rule.
+    const valid = await call(
+      s, ctx(), rpc("tools/call", { name: "custom", arguments: { page: { limit: 26 } } }),
+    );
+    expect(valid.body.result.content[0].text).toBe("Limit: 26");
+
+    const invalid = await call(
+      s, ctx(), rpc("tools/call", { name: "custom", arguments: { page: { limit: "25" } } }),
+    );
+    expect(invalid.body.result).toMatchObject({
+      isError: true,
+      content: [
+        { type: "text", text: expect.stringContaining("arguments.page.limit: expected number") },
+      ],
+    });
+  });
+
+  test.each([
+    { label: "null", schema: null },
+    { label: "boolean", schema: true },
+    { label: "array with a type property", schema: Object.assign([], { type: "object" }) },
+    { label: "non-object schema", schema: { type: "array" } },
+    { label: "missing root type", schema: { $ref: "#/$defs/Args" } },
+    { label: "inherited root type", schema: Object.create({ type: "object" }) as unknown },
+  ])("rejects $label as an inputSchema root", ({ schema }) => {
+    expect(() =>
+      server({
+        custom: tool({
+          description: "Custom",
+          inputSchema: schema as Record<string, unknown>,
+          handler: async () => null,
+        }),
+      }),
+    ).toThrow('Tool "custom" inputSchema must have type "object" at the root');
   });
 });
 
