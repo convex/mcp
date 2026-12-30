@@ -26,9 +26,9 @@ export const mcp = new McpServer(components.mcp, {
 });
 ```
 
-- **Tools from Convex validators.** `args` and `returns` become JSON Schema
-  (`inputSchema` / `outputSchema`). Bad arguments go back to the model as tool
-  errors it can fix.
+- **Tools from Convex validators.** By default, `args` and `returns` become JSON
+  Schema (`inputSchema` / `outputSchema`). Bad arguments go back to the model as
+  tool errors it can fix.
 - **A full OAuth 2.1 authorization server.** It supports discovery (RFC 9728 /
   RFC 8414), dynamic client registration, PKCE, rotating refresh tokens with
   replay detection, and audience-bound tokens. It works with claude.ai
@@ -193,6 +193,33 @@ export const mcp: McpServer<Id<"users">> = new McpServer(components.mcp, { ... }
 `getUserId` decides who a connection acts for. Return a stable ID that can't
 collide across identity providers, such as your users table ID or
 `identity.tokenIdentifier`.
+
+#### Customize the advertised input schema
+
+Set `inputSchema` to advertise extra details such as nested descriptions and
+limits. If your app uses Zod 4, you can pass the result of `z.toJSONSchema`:
+
+```ts
+import { z } from "zod";
+
+const page = z.strictObject({
+  limit: z.number().int().min(1).max(25).describe("Maximum number of todos to return"),
+});
+
+const listPage = tool({
+  description: "List a page of the user's todos",
+  scope: "todos:read",
+  args: { page: v.object({ limit: v.number() }) },
+  inputSchema: z.toJSONSchema(z.strictObject({ page }), { io: "input" }),
+  handler: (ctx, { page }, { userId }) =>
+    ctx.runQuery(internal.todos.listPageForUser, { userId: userId as Id<"users">, ...page }),
+});
+```
+
+The schema must have `type: "object"` at the root and describe the same inputs
+as `args`. It changes only `tools/list`; `args` still controls handler types
+and call validation. Enforce any extra rules, such as page size limits, in
+your handler or internal function.
 
 ### 2. Register the routes
 

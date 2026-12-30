@@ -125,8 +125,14 @@ export type ToolDefinition<
   title?: string;
   /** What the tool does, written for the model. */
   description: string;
-  /** Convex validators for the arguments; exposed as `inputSchema`. */
+  /** Convex validators for argument typing, validation, and the default `inputSchema`. */
   args?: Args;
+  /**
+   * JSON Schema advertised in `tools/list` instead of the schema derived from
+   * `args`. Must have `type: "object"` at the root. Keep it consistent with
+   * `args`; it does not validate or transform tool calls.
+   */
+  inputSchema?: JSONSchema;
   /** Optional validator for the result; exposed as `outputSchema`. */
   returns?: Returns;
   annotations?: ToolAnnotations;
@@ -303,6 +309,17 @@ export class McpServer<UserId extends string = string> {
         );
       }
       const args = toObjectValidator(definition.args ?? {});
+      const inputSchema = definition.inputSchema;
+      if (
+        inputSchema !== undefined &&
+        (!isObject(inputSchema) ||
+          !Object.hasOwn(inputSchema, "type") ||
+          inputSchema.type !== "object")
+      ) {
+        throw new Error(
+          `Tool "${name}" inputSchema must have type "object" at the root`,
+        );
+      }
       const returns: GenericValidator | undefined = definition.returns;
       const outputSchema = returns && toJsonSchema(returns);
       this.tools.set(name, {
@@ -314,7 +331,7 @@ export class McpServer<UserId extends string = string> {
           name,
           ...(definition.title ? { title: definition.title } : {}),
           description: definition.description,
-          inputSchema: toJsonSchema(args),
+          inputSchema: inputSchema ?? toJsonSchema(args),
           ...(outputSchema?.type === "object" ? { outputSchema } : {}),
           ...(definition.annotations
             ? { annotations: definition.annotations }
